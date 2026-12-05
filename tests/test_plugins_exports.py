@@ -284,3 +284,19 @@ def test_gee_sliding_window_rate_limiter() -> None:
     allowed_after, retry_after = limiter.try_acquire(now=t0 + 601.0)
     assert allowed_after is True
     assert retry_after == 0
+
+
+def test_build_bbox_polygon_around_point_metric_dimensions() -> None:
+    from shapely.geometry import shape as shapely_shape
+
+    from core.data import build_bbox_polygon_around_point
+
+    for target_km in (10.0, 20.0):
+        poly_gj = build_bbox_polygon_around_point(-37.3217, -59.1332, side_km=target_km)
+        assert poly_gj["type"] == "Polygon"
+        gdf = gpd.GeoDataFrame(geometry=[shapely_shape(poly_gj)], crs="EPSG:4326")
+        bm = gdf.to_crs(gdf.estimate_utm_crs()).total_bounds
+        w_km = (bm[2] - bm[0]) / 1000.0
+        h_km = (bm[3] - bm[1]) / 1000.0
+        assert abs(w_km - target_km) < 0.25
+        assert abs(h_km - target_km) < 0.25

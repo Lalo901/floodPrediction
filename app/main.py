@@ -56,6 +56,7 @@ from core.analytics import (
 from core.data import (
     SceneBundle,
     SlidingWindowRateLimiter,
+    build_bbox_polygon_around_point,
     fetch_gee_scene,
     gee_is_configured,
     list_gee_s1_scenes,
@@ -276,12 +277,18 @@ def _build_base_explorer_map(
     enable_draw: bool = False,
     preview_scene: SceneBundle | None = None,
     geo_target: dict[str, Any] | None = None,
+    active_polygon_geojson: dict[str, Any] | None = None,
 ) -> folium.Map:
     """Always-visible interactive base map (supports Satellite toggle, search jump, and GEE Draw)."""
     center = [-14.8, -64.9]
     zoom = 5
 
-    if geo_target is not None:
+    if active_polygon_geojson is not None and enable_draw:
+        _ap = shapely_shape(active_polygon_geojson)
+        w_p, s_p, e_p, n_p = _ap.bounds
+        center = [(s_p + n_p) / 2.0, (w_p + e_p) / 2.0]
+        zoom = 11
+    elif geo_target is not None:
         center = [geo_target["lat"], geo_target["lon"]]
         zoom = int(geo_target.get("zoom", 11))
     elif preview_scene is not None and not enable_draw:
@@ -292,7 +299,22 @@ def _build_base_explorer_map(
     m = folium.Map(location=center, zoom_start=zoom, tiles=None, control_scale=True)
     _add_basemap_layers(m, active_basemap=active_basemap)
 
-    if geo_target is not None:
+    if active_polygon_geojson is not None and enable_draw:
+        _ap = shapely_shape(active_polygon_geojson)
+        w_p, s_p, e_p, n_p = _ap.bounds
+        folium.GeoJson(
+            active_polygon_geojson,
+            style_function=lambda _f: {
+                "color": "#00B4FF",
+                "weight": 2.5,
+                "dashArray": "6",
+                "fillColor": "#00B4FF",
+                "fillOpacity": 0.14,
+            },
+            tooltip="Polígono activo (AOI GEE)",
+        ).add_to(m)
+        m.fit_bounds([[s_p, w_p], [n_p, e_p]], padding=(28, 28))
+    elif geo_target is not None:
         if geo_target.get("bounds"):
             m.fit_bounds(geo_target["bounds"])
         folium.CircleMarker(
@@ -663,7 +685,7 @@ def _render_help_popover() -> None:
 
 def _render_map_toolbar() -> tuple[str, dict[str, Any] | None]:
     """Render compact search bar (country/province/city/coords) + basemap switcher above the map."""
-    c_form, c_base = st.columns([2.75, 1.95], vertical_alignment="center")
+    c_form, c_base = st.columns([2.4, 2.3], vertical_alignment="center")
 
     with c_form, st.form("map_search_form", border=False):
         f_in, f_btn = st.columns([3.8, 1.0], vertical_alignment="center")
@@ -826,7 +848,7 @@ def _render_data_panel(
         btn_text = "Ejecutar Comparación" if chosen_model_2 else "Ejecutar Detección"
         run_btn = st.button(btn_text, type="primary", width="stretch", key="cfg_run_btn")
     else:
-        st.caption("Busca tu ciudad y dibuja el polígono (<= 20 km) en el mapa.")
+        st.caption("Elige alcance (400 o 900 km²) y dibuja o genera un recuadro en el mapa.")
 
     if st.session_state.get("last_result") is not None and st.button(
         "Limpiar resultado",
@@ -894,41 +916,112 @@ def _render_map_workspace(
 
     # --- Mode: Live GEE Polygon Drawing ---
     if source_mode == "Polígono en vivo (GEE)":
-        g1, g2, g3 = st.columns([1.1, 1.1, 1.6], vertical_alignment="bottom")
+        gee_mode_specs = {
+            "Alta precisión (20×20 km · máx. 400 km²)": (20.0, 400.0),
+            "Macro-cuenca (35 km/lado · máx. 900 km²)": (35.0, 900.0),
+        }
+        gee_scope_label = st.segmented_control(
+            "Alcance espacial GEE",
+            options=list(gee_mode_specs.keys()),
+            default=st.session_state.get("gee_scope_label", "Alta precisión (20×20 km · máx. 400 km²)"),
+            label_visibility="collapsed",
+            key="gee_scope_picker",
+        ) or "Alta precisión (20×20 km · máx. 400 km²)"
+        st.session_state["gee_scope_label"] = gee_scope_label
+        max_side_km, max_area_km2 = gee_mode_specs[gee_scope_label]
+
+        g1, g2, g3 = st.columns([1.05, 1.05, 1.9], vertical_alignment="bottom")
         start_d = g1.date_input("Fecha inicio (GEE)", value=date.today() - timedelta(days=30), key="gee_start")
         end_d = g2.date_input("Fecha fin (GEE)", value=date.today(), key="gee_end")
 
         poly_too_big = False
-        poly_status_msg = "Dibuja un polígono (<= 20 x 20 km) con las herramientas a la izquierda del mapa."
+        poly_eff_res_m: float | None = None
+        poly_status_msg = (
+            f"Dibuja un rectángulo o polígono (<= {max_side_km:.0f} km/lado, máx. {max_area_km2:.0f} km²) "
+            "con las herramientas a la izquierda del mapa, o usa un recuadro rápido tras buscar una ciudad."
+        )
         if "gee_polygon" in st.session_state:
             _poly = shapely_shape(st.session_state["gee_polygon"])
             _gdf = gpd.GeoDataFrame(geometry=[_poly], crs="EPSG:4326")
             _bm = _gdf.to_crs(_gdf.estimate_utm_crs()).total_bounds
             _w_km = (_bm[2] - _bm[0]) / 1000.0
             _h_km = (_bm[3] - _bm[1]) / 1000.0
-            poly_too_big = _w_km > 20.0 or _h_km > 20.0
+            _area_km2 = _w_km * _h_km
+            _w_px = max(64, min(round((_w_km * 1000.0) / 10.0), 1024))
+            _h_px = max(64, min(round((_h_km * 1000.0) / 10.0), 1024))
+            poly_eff_res_m = max((_w_km * 1000.0) / _w_px, (_h_km * 1000.0) / _h_px)
+            poly_too_big = _w_km > max_side_km or _h_km > max_side_km or _area_km2 > max_area_km2
             if poly_too_big:
-                poly_status_msg = f"Polígono de {_w_km:.1f} x {_h_km:.1f} km excede el máximo de 20 x 20 km."
+                poly_status_msg = (
+                    f"Polígono de {_w_km:.1f} × {_h_km:.1f} km ({_area_km2:.0f} km²) excede el modo actual "
+                    f"(máx. {max_side_km:.0f} km/lado y {max_area_km2:.0f} km²). "
+                    "Cambia a Macro-cuenca (900 km²) o dibuja un área menor."
+                )
             else:
-                poly_status_msg = f"Polígono válido: {_w_km:.1f} x {_h_km:.1f} km."
+                res_note = (
+                    " · escala macro-cuenca"
+                    if poly_eff_res_m > 20.0
+                    else " · alta fidelidad"
+                )
+                poly_status_msg = (
+                    f"Polígono válido: {_w_km:.1f} × {_h_km:.1f} km ({_area_km2:.0f} km² / "
+                    f"{_area_km2 * 100:,.0f} ha) · resolución efectiva ~{poly_eff_res_m:.1f} m/px{res_note}."
+                )
 
         if g3.button(
-            "Buscar escenas Sentinel-1 en GEE",
+            "Buscar escenas satelitales (S1 + S2) en GEE",
             disabled=(poly_too_big or "gee_polygon" not in st.session_state),
             width="stretch",
             key="gee_search_btn",
+            help="Indexa pasadas Sentinel-1 (ancla todo-clima) y al descargar empareja automáticamente Sentinel-2 (±3 días, Cloud Score+) y terreno.",
         ):
             try:
-                with st.spinner("Consultando catálogo COPERNICUS/S1_GRD en GEE..."):
+                with st.spinner("Consultando catálogo Sentinel-1 (ancla S1 + S2) en GEE..."):
                     st.session_state["gee_scenes"] = list_gee_s1_scenes(
                         st.session_state["gee_polygon"],
                         start_d.strftime("%Y-%m-%d"),
                         end_d.strftime("%Y-%m-%d"),
                     )
                 if not st.session_state["gee_scenes"]:
-                    st.info("No se encontraron escenas Sentinel-1 en ese rango de fechas.")
+                    st.info("No se encontraron escenas satelitales en ese rango de fechas.")
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Error consultando GEE: {exc}")
+
+        # Quick metric AOI buttons when a city/location was searched (zero manual drawing needed)
+        if geo_target is not None or "gee_polygon" in st.session_state:
+            qb1, qb2, qb3 = st.columns([1.3, 1.3, 1.1])
+            if geo_target is not None and qb1.button(
+                "Recuadro 10×10 km aquí",
+                width="stretch",
+                key="gee_quick_10km",
+            ):
+                st.session_state["gee_polygon"] = build_bbox_polygon_around_point(
+                    geo_target["lat"], geo_target["lon"], side_km=10.0
+                )
+                st.session_state["gee_scenes"] = []
+                st.session_state["last_result"] = None
+                st.session_state["last_result_2"] = None
+                st.rerun()
+            if geo_target is not None and qb2.button(
+                "Recuadro 20×20 km aquí",
+                width="stretch",
+                key="gee_quick_20km",
+            ):
+                st.session_state["gee_polygon"] = build_bbox_polygon_around_point(
+                    geo_target["lat"], geo_target["lon"], side_km=20.0
+                )
+                st.session_state["gee_scenes"] = []
+                st.session_state["last_result"] = None
+                st.session_state["last_result_2"] = None
+                st.rerun()
+            if "gee_polygon" in st.session_state and qb3.button(
+                "Limpiar polígono",
+                width="stretch",
+                key="gee_clear_poly",
+            ):
+                st.session_state.pop("gee_polygon", None)
+                st.session_state["gee_scenes"] = []
+                st.rerun()
 
         if poly_too_big:
             st.warning(poly_status_msg)
@@ -945,7 +1038,7 @@ def _render_map_workspace(
                 )
             s_pick, s_run = st.columns([2.2, 1.4], vertical_alignment="bottom")
             scene_opts = {f"{s['date']} ({s['orbit']})": s for s in scenes_found}
-            pick = s_pick.selectbox("Escena Sentinel-1 encontrada", list(scene_opts.keys()), key="gee_pick_sc")
+            pick = s_pick.selectbox("Escena satelital (S1 + S2 ±3d)", list(scene_opts.keys()), key="gee_pick_sc")
             if s_run.button("Descargar GEE y ejecutar", type="primary", width="stretch", key="gee_run_btn"):
                 if APP_MODE != "local":
                     allowed, retry_s = gee_limiter.try_acquire()
@@ -963,6 +1056,8 @@ def _render_map_workspace(
                             st.session_state["gee_polygon"],
                             s1_date=sc_meta["date"],
                             orbit=sc_meta["orbit"],
+                            max_side_km=max_side_km,
+                            max_area_km2=max_area_km2,
                         )
                         lag = compute_s1_s2_lag_days(gee_bundle.s1_date, gee_bundle.s2_date)
                         b_ok, b_msg = check_config_b_eligibility(
@@ -990,17 +1085,24 @@ def _render_map_workspace(
                     st.error(f"Error descargando/procesando desde GEE: {exc}")
 
         if st.session_state.get("last_result") is None:
+            active_poly = st.session_state.get("gee_polygon")
+            poly_tag = (
+                f"poly_{round(shapely_shape(active_poly).bounds[0], 3)}_{round(shapely_shape(active_poly).bounds[1], 3)}"
+                if active_poly is not None
+                else "nopoly"
+            )
             view_tag = (
-                f"{active_basemap}_{geo_target['lat']:.4f}_{geo_target['lon']:.4f}"
+                f"{active_basemap}_{geo_target['lat']:.4f}_{geo_target['lon']:.4f}_{poly_tag}"
                 if geo_target is not None
-                else f"{active_basemap}_default"
+                else f"{active_basemap}_default_{poly_tag}"
             )
             draw_map = _build_base_explorer_map(
                 active_basemap=active_basemap,
                 enable_draw=True,
                 geo_target=geo_target,
+                active_polygon_geojson=active_poly,
             )
-            draw_out = st_folium(draw_map, height=540, width=None, key=f"gee_draw_map_{view_tag}")
+            draw_out = st_folium(draw_map, height=520, width=None, key=f"gee_draw_map_{view_tag}")
             last_drawn = (draw_out or {}).get("last_active_drawing")
             if (
                 last_drawn

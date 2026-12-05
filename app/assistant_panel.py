@@ -159,7 +159,7 @@ def render_assistant_dock(
         )
 
         if preset.id == "ollama":
-            col_m, col_r = st.columns([2.6, 1.2], vertical_alignment="bottom")
+            col_m, col_r = st.columns([2.0, 1.5], vertical_alignment="bottom")
             if col_r.button("Refrescar", key="ai_refresh_ollama", width="stretch"):
                 st.session_state["ollama_models_cache"] = list_ollama_models(base_url, app_mode=app_mode)
             if "ollama_models_cache" not in st.session_state:

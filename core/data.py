@@ -469,11 +469,32 @@ def list_gee_s1_scenes(
     return scenes
 
 
+def build_bbox_polygon_around_point(
+    lat: float,
+    lon: float,
+    side_km: float = 10.0,
+) -> dict[str, Any]:
+    """Create an exact metric square GeoJSON Polygon (`side_km × side_km`) centered on `(lat, lon)`."""
+    from shapely.geometry import Point, mapping
+
+    side_m = max(1000.0, min(float(side_km) * 1000.0, 35_000.0))
+    pt_gdf = gpd.GeoDataFrame(geometry=[Point(float(lon), float(lat))], crs="EPSG:4326")
+    utm = pt_gdf.estimate_utm_crs()
+    pt_utm = pt_gdf.to_crs(utm).geometry.iloc[0]
+    half = side_m / 2.0
+    from shapely.geometry import box as shapely_box
+
+    sq_utm = shapely_box(pt_utm.x - half, pt_utm.y - half, pt_utm.x + half, pt_utm.y + half)
+    sq_wgs = gpd.GeoDataFrame(geometry=[sq_utm], crs=utm).to_crs("EPSG:4326").geometry.iloc[0]
+    return dict(mapping(sq_wgs))
+
+
 def fetch_gee_scene(
     polygon_geojson: dict[str, Any],
     s1_date: str,
     orbit: str | None = None,
     max_side_km: float = 20.0,
+    max_area_km2: float = 400.0,
     target_res_m: float = 10.0,
     max_dim_px: int = 1024,
 ) -> SceneBundle:
@@ -489,10 +510,11 @@ def fetch_gee_scene(
     bounds_m = gdf.to_crs(utm).total_bounds
     width_km = (bounds_m[2] - bounds_m[0]) / 1000.0
     height_km = (bounds_m[3] - bounds_m[1]) / 1000.0
-    if width_km > max_side_km or height_km > max_side_km:
+    bbox_area_km2 = width_km * height_km
+    if width_km > max_side_km or height_km > max_side_km or bbox_area_km2 > max_area_km2:
         raise ValueError(
-            f"El polígono mide {width_km:.1f}×{height_km:.1f} km "
-            f"(máximo permitido: {max_side_km:.0f} km por lado)."
+            f"El polígono mide {width_km:.1f}×{height_km:.1f} km ({bbox_area_km2:.0f} km²). "
+            f"Máximo permitido en este modo: {max_side_km:.0f} km/lado y {max_area_km2:.0f} km²."
         )
 
     west, south, east, north = poly.bounds

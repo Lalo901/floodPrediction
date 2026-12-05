@@ -1,0 +1,200 @@
+"""Real-browser E2E test suite using Playwright Chromium for Flood Mapper MVP.
+
+Usage:
+  - Self-hosted local Streamlit (default):
+      .venv/bin/python tests/e2e_browser.py
+  - Against a live URL (e.g. Cloudflare Tunnel or HF Space):
+      .venv/bin/python tests/e2e_browser.py --url https://segmentacioninundacion.capa8.com.ar
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+import requests
+from playwright.sync_api import Page, sync_playwright
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _wait_for_streamlit(base_url: str, timeout_s: float = 25.0) -> None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        with suppress(Exception):
+            r = requests.get(f"{base_url.rstrip('/')}/_stcore/health", timeout=2)
+            if r.status_code == 200 and r.text.strip() == "ok":
+                return
+        time.sleep(0.5)
+    raise RuntimeError(f"Streamlit did not become healthy at {base_url} within {timeout_s}s.")
+
+
+def _wait_idle(page: Page, timeout_ms: int = 20_000) -> None:
+    """Wait until Streamlit finishes running its script."""
+    page.wait_for_timeout(400)
+    status = page.locator('[data-testid="stStatusWidget"]')
+    with suppress(Exception):
+        status.wait_for(state="hidden", timeout=timeout_ms)
+    page.wait_for_timeout(300)
+
+
+def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
+    if screenshot_dir is not None:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+
+        print(f"1) Opening {base_url} (1366x768)...")
+        page.goto(base_url, wait_until="domcontentloaded", timeout=30_000)
+        page.get_by_text("Flood Mapper").first.wait_for(timeout=20_000)
+        _wait_idle(page)
+        assert page.locator("iframe").count() >= 1, "Initial base map iframe not rendered!"
+        print("   PASS: Initial map-first layout rendered.")
+
+        # 2) Verify uniform popover widths for Complementos & Ayuda
+        widths: dict[str, float] = {}
+        for menu_name in ("Complementos", "Ayuda"):
+            page.get_by_role("button", name=menu_name, exact=True).click()
+            body = page.locator('[data-testid="stPopoverBody"]').first
+            body.wait_for(state="visible", timeout=5_000)
+            box = body.bounding_box()
+            assert box is not None, f"Popover {menu_name} has no bounding box"
+            widths[menu_name] = round(box["width"], 1)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+        print(f"2) Uniform popover widths: {widths}")
+        assert abs(widths["Complementos"] - widths["Ayuda"]) <= 8.0, f"Popover width mismatch: {widths}"
+        print("   PASS: Complementos and Ayuda popovers share identical width.")
+
+        # 3) Test Offline detection + Opacity + AI Assistant dock
+        page.get_by_role("button", name="Ejecutar Detección").click()
+        _wait_idle(page, timeout_ms=30_000)
+        page.get_by_text("Inundación (ha)").first.wait_for(timeout=20_000)
+        print("3) PASS: Offline detection completed and KPIs rendered.")
+
+        page.get_by_role("button", name="Asistente IA", exact=True).click()
+        _wait_idle(page)
+        page.locator('[data-testid="stChatInput"]').first.wait_for(state="visible", timeout=10_000)
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_result_and_ai.png"))
+        page.get_by_role("button", name="Asistente IA", exact=True).click()
+        _wait_idle(page)
+        print("4) PASS: AI Assistant dock opened with native stChatInput and closed cleanly.")
+
+        # 4) Test Live GEE mode: A/B spatial scope selector + Quick 10x10 km AOI + S1+S2 button enablement
+        gee_radio = page.get_by_text("Polígono en vivo (GEE)")
+        if gee_radio.count() > 0:
+            # Clear offline result first so GEE draw map is visible
+            clear_btn = page.get_by_role("button", name="Limpiar resultado")
+            if clear_btn.count() > 0:
+                clear_btn.click()
+                _wait_idle(page)
+
+            gee_radio.first.click()
+            _wait_idle(page)
+
+            # Verify both A and B options exist
+            page.get_by_text("Alta precisión (20×20 km · máx. 400 km²)").first.wait_for(timeout=10_000)
+            page.get_by_text("Macro-cuenca (35 km/lado · máx. 900 km²)").first.wait_for(timeout=10_000)
+
+            search_btn = page.get_by_role("button", name="Buscar escenas satelitales (S1 + S2) en GEE")
+            assert search_btn.is_disabled(), "GEE search button should be disabled before drawing/creating AOI"
+
+            # Search Tandil coordinates offline (fast & deterministic)
+            geo_input = page.get_by_placeholder("País, provincia, ciudad o lat, lon (ej. Salta, Argentina)")
+            geo_input.fill("-37.3217, -59.1332")
+            page.get_by_role("button", name="Buscar", exact=True).click()
+            _wait_idle(page)
+
+            # Click quick 10x10 km AOI button -> button MUST become enabled!
+            page.get_by_role("button", name="Recuadro 10×10 km aquí").click()
+            _wait_idle(page)
+            assert not search_btn.is_disabled(), "GEE search button must enable after creating 10x10 km AOI!"
+            page.get_by_text("Polígono válido: 10.0 × 10.0 km").first.wait_for(timeout=10_000)
+
+            # Switch to Macro-cuenca option B
+            page.get_by_text("Macro-cuenca (35 km/lado · máx. 900 km²)").first.click()
+            _wait_idle(page)
+            if screenshot_dir is not None:
+                page.screenshot(path=str(screenshot_dir / "e2e_gee_tandil_aoi.png"))
+            print("5) PASS: GEE A/B modes, quick 10x10 km AOI on Tandil, and S1+S2 button enablement verified.")
+        else:
+            print("5) SKIP: GEE mode disabled in this environment (ENABLE_GEE=false).")
+
+        # 5) Check Historial view
+        page.get_by_text("Historial", exact=True).first.click()
+        _wait_idle(page)
+        page.get_by_role("button", name="Cargar en el Mapa").first.wait_for(timeout=10_000)
+        print("6) PASS: Historial view and Cargar en el Mapa button verified.")
+
+        browser.close()
+
+    assert not page_errors, f"Uncaught JS page errors: {page_errors}"
+    print(f"BROWSER E2E COMPLETE: 0 uncaught JS errors (console error count: {len(console_errors)}).")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Playwright Chromium E2E test for Flood Mapper MVP")
+    parser.add_argument("--url", default="", help="Existing app URL (if omitted, starts local Streamlit on 8770)")
+    parser.add_argument("--screenshots", default="", help="Optional directory to save verification PNGs")
+    args = parser.parse_args()
+
+    shot_dir = Path(args.screenshots) if args.screenshots else None
+    if args.url:
+        _wait_for_streamlit(args.url)
+        run_browser_e2e(args.url, screenshot_dir=shot_dir)
+        return
+
+    port = 8770
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env.setdefault("APP_MODE", "local")
+    env.setdefault("ENABLE_GEE", "true")
+    proc = subprocess.Popen(
+        [
+            str(PROJECT_ROOT / ".venv" / "bin" / "streamlit"),
+            "run",
+            str(PROJECT_ROOT / "app" / "main.py"),
+            "--server.headless=true",
+            "--server.address=127.0.0.1",
+            f"--server.port={port}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        cwd=str(PROJECT_ROOT),
+    )
+    try:
+        _wait_for_streamlit(base_url)
+        run_browser_e2e(base_url, screenshot_dir=shot_dir)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001
+        print(f"E2E FAILED: {exc}", file=sys.stderr)
+        sys.exit(1)
