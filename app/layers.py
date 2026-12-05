@@ -52,7 +52,7 @@ def render_s1_rgba(s1: np.ndarray) -> np.ndarray:
     return np.stack([r, g, b, a], axis=-1)
 
 
-def render_s2_rgb_rgba(s2: np.ndarray) -> np.ndarray:
+def render_s2_rgb_rgba(s2: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
     """Natural-color Sentinel-2 RGB (B4, B3, B2) from 13-band or 6-band arrays."""
     if s2.shape[0] == 13:
         r_raw, g_raw, b_raw = s2[3], s2[2], s2[1]
@@ -64,6 +64,8 @@ def render_s2_rgb_rgba(s2: np.ndarray) -> np.ndarray:
         & np.isfinite(b_raw)
         & ((r_raw + g_raw + b_raw) > 0)
     )
+    if valid_mask is not None:
+        valid = valid & valid_mask
     r = _stretch_channel(r_raw.astype(np.float32))
     g = _stretch_channel(g_raw.astype(np.float32))
     b = _stretch_channel(b_raw.astype(np.float32))
@@ -71,11 +73,17 @@ def render_s2_rgb_rgba(s2: np.ndarray) -> np.ndarray:
     return np.stack([r, g, b, a], axis=-1)
 
 
-def render_water_index_rgba(s2: np.ndarray, index: str = "mndwi") -> np.ndarray:
+def render_water_index_rgba(
+    s2: np.ndarray,
+    index: str = "mndwi",
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Render NDWI or MNDWI on a diverging dry-brown -> white -> water-blue ramp."""
     b3, b8, b11 = _extract_s2_b3_b8_b11(s2)
     second = b11 if index.lower() == "mndwi" else b8
     valid = np.isfinite(b3) & np.isfinite(second) & ((b3 + second) > 1e-4)
+    if valid_mask is not None:
+        valid = valid & valid_mask
     idx = np.where(valid, (b3 - second) / (b3 + second + 1e-6), 0.0)
     # Map [-0.5, +0.5] -> [0, 1]
     t = np.clip((idx + 0.5) / 1.0, 0.0, 1.0)
@@ -92,10 +100,16 @@ def render_water_index_rgba(s2: np.ndarray, index: str = "mndwi") -> np.ndarray:
     return np.stack([r, g, b, a], axis=-1)
 
 
-def render_hand_rgba(terrain: np.ndarray, max_m: float = 25.0) -> np.ndarray:
+def render_hand_rgba(
+    terrain: np.ndarray,
+    max_m: float = 25.0,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Render HAND (m) from blue (0 m, low drainage) to tan/brown (>= max_m)."""
     hand = terrain[1]
     valid = np.isfinite(hand)
+    if valid_mask is not None:
+        valid = valid & valid_mask
     norm = np.clip(np.where(valid, hand, 0.0) / max_m, 0.0, 1.0)
     r = (np.clip(norm * 1.6, 0, 1) * 210 + 20).astype(np.uint8)
     g = (np.clip(1.0 - np.abs(norm - 0.45) * 1.6, 0, 1) * 190 + 40).astype(np.uint8)
@@ -104,17 +118,29 @@ def render_hand_rgba(terrain: np.ndarray, max_m: float = 25.0) -> np.ndarray:
     return np.stack([r, g, b, a], axis=-1)
 
 
-def render_low_hand_rgba(terrain: np.ndarray, threshold_m: float = 2.0) -> np.ndarray:
+def render_low_hand_rgba(
+    terrain: np.ndarray,
+    threshold_m: float = 2.0,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Highlight topographically low terrain (`HAND < threshold_m`) as static context."""
     hand = terrain[1]
     low_zone = np.isfinite(hand) & (hand <= threshold_m)
+    if valid_mask is not None:
+        low_zone = low_zone & valid_mask
     return render_mask_rgba(low_zone.astype(np.uint8), rgb=(99, 102, 241), alpha=125)
 
 
-def render_slope_rgba(terrain: np.ndarray, max_deg: float = 20.0) -> np.ndarray:
+def render_slope_rgba(
+    terrain: np.ndarray,
+    max_deg: float = 20.0,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Render terrain slope (deg): green/flat -> yellow -> dark red/steep."""
     slope = terrain[0]
     valid = np.isfinite(slope)
+    if valid_mask is not None:
+        valid = valid & valid_mask
     norm = np.clip(np.where(valid, slope, 0.0) / max_deg, 0.0, 1.0)
     r = np.clip(norm * 2.0 * 220 + 30, 0, 255).astype(np.uint8)
     g = np.clip((1.0 - np.maximum(norm - 0.4, 0.0) * 1.5) * 200, 0, 255).astype(np.uint8)

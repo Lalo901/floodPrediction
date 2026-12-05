@@ -300,3 +300,79 @@ def test_build_bbox_polygon_around_point_metric_dimensions() -> None:
         h_km = (bm[3] - bm[1]) / 1000.0
         assert abs(w_km - target_km) < 0.25
         assert abs(h_km - target_km) < 0.25
+
+
+def test_terrain_layers_respect_valid_mask() -> None:
+    import numpy as np
+
+    from app.layers import render_hand_rgba, render_low_hand_rgba, render_slope_rgba
+
+    h, w = 32, 32
+    terrain = np.zeros((4, h, w), dtype=np.float32)
+    terrain[0] = 5.0  # slope
+    terrain[1] = 1.0  # hand < 2m everywhere
+    vm = np.zeros((h, w), dtype=bool)
+    vm[8:24, 8:24] = True
+
+    for rgba in (
+        render_hand_rgba(terrain, valid_mask=vm),
+        render_low_hand_rgba(terrain, valid_mask=vm),
+        render_slope_rgba(terrain, valid_mask=vm),
+    ):
+        assert np.all(rgba[~vm, 3] == 0), "Pixels outside AOI valid_mask must be fully transparent!"
+        assert np.all(rgba[vm, 3] > 0), "Pixels inside AOI valid_mask must be visible!"
+
+
+def test_build_geopdf_map_is_valid_iso32000_geopdf() -> None:
+    import numpy as np
+
+    from core.exports_gis import build_geopdf_map
+
+    h, w = 64, 64
+    vm = np.zeros((h, w), dtype=bool)
+    vm[6:58, 6:58] = True
+    s1 = np.full((2, h, w), -12.0, dtype=np.float32)
+    s1[:, ~vm] = np.nan
+    terrain = np.full((4, h, w), 1.5, dtype=np.float32)
+    terrain[:, ~vm] = np.nan
+    flood_mask = np.zeros((h, w), dtype=np.uint8)
+    flood_mask[20:40, 20:40] = 1
+    proba = flood_mask.astype(np.float32) * 0.9
+
+    res = {
+        "analysis_id": 99,
+        "scene": SimpleNamespace(
+            scene_id="Bolivia_test",
+            event_name="Bolivia",
+            source="offline",
+            s1=s1,
+            s2=None,
+            terrain=terrain,
+            label=None,
+            s1_date="2018-02-15",
+            s2_date=None,
+            bounds_wgs84=(-64.95, -14.85, -64.85, -14.75),
+        ),
+        "model_row": {"name": "rf_A", "config": "A"},
+        "valid_mask": vm,
+        "proba": proba,
+        "post": SimpleNamespace(flood_mask=flood_mask, perm_water_mask=None, raw_water_mask=flood_mask),
+        "summary": {
+            "aoi_ha": 1000.0,
+            "flooded_ha": 120.5,
+            "perm_water_ha": 10.0,
+            "flood_polygon_count": 3,
+            "flooded_pct_of_valid": 12.1,
+            "confidence": {"high_conf_ha": 110.0, "high_conf_pct": 91.3, "moderate_conf_ha": 10.5},
+            "hotspots": [{"foco": "#1", "area_ha": 80.0, "lat": -14.80, "lon": -64.90}],
+        },
+        "live_metrics": None,
+    }
+    pdf_bytes = build_geopdf_map(
+        res,
+        active_layers=["s1_sar", "hand", "slope", "flood_m1", "hotspots"],
+        mask_opacity=0.85,
+    )
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert len(pdf_bytes) > 5_000
+    assert b"/VP" in pdf_bytes and b"/Measure" in pdf_bytes and b"/GCS" in pdf_bytes

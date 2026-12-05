@@ -82,11 +82,33 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         assert abs(widths["Complementos"] - widths["Ayuda"]) <= 8.0, f"Popover width mismatch: {widths}"
         print("   PASS: Complementos and Ayuda popovers share identical width.")
 
-        # 3) Test Offline detection + Opacity + AI Assistant dock
+        # 3) Test Offline detection + Referencias legend + GeoPDF generation + AI Assistant dock
         page.get_by_role("button", name="Ejecutar Detección").click()
         _wait_idle(page, timeout_ms=30_000)
         page.get_by_text("Inundación (ha)").first.wait_for(timeout=20_000)
         print("3) PASS: Offline detection completed and KPIs rendered.")
+
+        # Open Referencias visual color & symbol legend popover
+        page.get_by_role("button", name="Referencias", exact=True).click()
+        ref_body = page.locator('[data-testid="stPopoverBody"]').first
+        ref_body.wait_for(state="visible", timeout=5_000)
+        ref_body.get_by_text("CLASIFICACIÓN Y FOCOS").wait_for(timeout=5_000)
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_referencias_open.png"))
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        print("3b) PASS: Referencias popover rendered with cartographic symbols and color ramps.")
+
+        # Open GeoPDF popover -> generate ISO 32000 GeoPDF -> verify download button appears
+        page.get_by_role("button", name="GeoPDF", exact=True).click()
+        pdf_body = page.locator('[data-testid="stPopoverBody"]').first
+        pdf_body.wait_for(state="visible", timeout=5_000)
+        pdf_body.get_by_role("button", name="Generar GeoPDF para impresión").click()
+        _wait_idle(page, timeout_ms=25_000)
+        page.get_by_role("button", name="Descargar GeoPDF (.pdf)").first.wait_for(state="visible", timeout=15_000)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        print("3c) PASS: GeoPDF generated on demand and Descargar GeoPDF (.pdf) ready.")
 
         page.get_by_role("button", name="Asistente IA", exact=True).click()
         _wait_idle(page)

@@ -45,7 +45,12 @@ from app.layers import (
     render_water_index_rgba,
     rgba_to_data_url,
 )
-from app.plugins_panel import render_plugins_popover_content, render_tools_popover_content
+from app.plugins_panel import (
+    render_geopdf_export_section,
+    render_plugins_popover_content,
+    render_references_popover_content,
+    render_tools_popover_content,
+)
 from core.analytics import (
     check_config_b_eligibility,
     compute_s1_s2_lag_days,
@@ -364,21 +369,22 @@ def _get_cached_result_overlays(
         cache.clear()
 
     scene: SceneBundle = res["scene"]
+    vm = res["valid_mask"]
     urls: dict[str, str] = {
         "s1": rgba_to_data_url(render_s1_rgba(scene.s1)),
         "flood1": rgba_to_data_url(
             render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=215)
         ),
-        "proba": rgba_to_data_url(render_probability_rgba(res["proba"], res["valid_mask"])),
+        "proba": rgba_to_data_url(render_probability_rgba(res["proba"], vm)),
     }
     if scene.s2 is not None:
-        urls["s2"] = rgba_to_data_url(render_s2_rgb_rgba(scene.s2))
-        urls["mndwi"] = rgba_to_data_url(render_water_index_rgba(scene.s2, index="mndwi"))
-        urls["ndwi"] = rgba_to_data_url(render_water_index_rgba(scene.s2, index="ndwi"))
+        urls["s2"] = rgba_to_data_url(render_s2_rgb_rgba(scene.s2, valid_mask=vm))
+        urls["mndwi"] = rgba_to_data_url(render_water_index_rgba(scene.s2, index="mndwi", valid_mask=vm))
+        urls["ndwi"] = rgba_to_data_url(render_water_index_rgba(scene.s2, index="ndwi", valid_mask=vm))
     if scene.terrain is not None:
-        urls["hand"] = rgba_to_data_url(render_hand_rgba(scene.terrain))
-        urls["low_hand"] = rgba_to_data_url(render_low_hand_rgba(scene.terrain, threshold_m=2.0))
-        urls["slope"] = rgba_to_data_url(render_slope_rgba(scene.terrain))
+        urls["hand"] = rgba_to_data_url(render_hand_rgba(scene.terrain, valid_mask=vm))
+        urls["low_hand"] = rgba_to_data_url(render_low_hand_rgba(scene.terrain, threshold_m=2.0, valid_mask=vm))
+        urls["slope"] = rgba_to_data_url(render_slope_rgba(scene.terrain, valid_mask=vm))
 
     perm_mask = res["post"].perm_water_mask
     if perm_mask is not None and perm_mask.any():
@@ -1161,8 +1167,8 @@ def _render_map_workspace(
     live_m = res["live_metrics"]
     hotspots = summary.get("hotspots", [])
 
-    # Quick controls right above the result map: Opacity (Propuesta 1) + Hotspot Focus (Propuesta 2)
-    ctrl_op, ctrl_hs = st.columns([1.45, 2.55], vertical_alignment="center")
+    # Quick controls right above the result map: Opacity + Hotspot Focus + Referencias + GeoPDF
+    ctrl_op, ctrl_hs, ctrl_ref, ctrl_pdf = st.columns([1.35, 1.85, 0.95, 0.85], vertical_alignment="center")
     op_map = {"40%": 0.40, "65%": 0.65, "85%": 0.85, "100%": 1.00}
     op_pick = ctrl_op.segmented_control(
         "Opacidad máscara",
@@ -1186,6 +1192,13 @@ def _render_map_workspace(
         ) or "Escena"
         if hs_pick != "Escena":
             focused_hotspot = next((h for h in hotspots if h["foco"] == hs_pick), None)
+
+    with ctrl_ref.popover("Referencias", width="stretch"):
+        render_references_popover_content(res=res, res2=res2)
+
+    with ctrl_pdf.popover("GeoPDF", width="stretch"):
+        st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
+        render_geopdf_export_section(res=res, res2=res2, key_prefix="mapbar")
 
     focus_key = (
         f"hs_{focused_hotspot['foco']}"

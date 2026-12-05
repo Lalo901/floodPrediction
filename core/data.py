@@ -561,6 +561,7 @@ def fetch_gee_scene(
 
     terrain = fetch_gee_terrain_for_profile(profile, pixel_res_m=eff_res_m)
     perm_water = ((terrain[3] > 0.5) & inside_poly).astype(np.uint8)
+    terrain[:, ~inside_poly] = np.nan
 
     # Search nearest S2 L1C within ±3 days and mask clouds inside the polygon via Cloud Score+
     s2_start = (dt - timedelta(days=3)).strftime("%Y-%m-%d")

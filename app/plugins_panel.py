@@ -1,9 +1,9 @@
-"""Streamlit UI for uniform top-bar popovers: `Herramientas` and `Complementos`.
+"""Streamlit UI for uniform top-bar popovers (`Herramientas`, `Complementos`) and
+cartographic `Referencias` legend + GeoPDF print/export.
 
-Clean, icon-free desktop-GIS styling. Both menus open identically as fixed-width
-dropdown popovers anchored to the top bar. UTM buffer exports are cached per
-`(analysis_id, buffer_m)` so reruns remain instant (<5 ms).
-Installation of whitelisted open-source packages is strictly restricted to `APP_MODE=local`.
+Clean, icon-free desktop-GIS styling. UTM buffer exports are cached per
+`(analysis_id, buffer_m)` and GeoPDF generation is strictly on-demand so normal
+reruns remain instant (<5 ms).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import streamlit as st
 from core.analytics import compute_scene_reliability_badge
 from core.exports_gis import (
     build_executive_report_md,
+    build_geopdf_map,
     build_maplibre_style_layer,
     build_qgis_qml_style,
     build_safety_buffer_geojson,
@@ -41,6 +42,160 @@ def _get_cached_safety_buffer(res: dict[str, Any], buf_m: int) -> tuple[bytes, f
     return cache[key]
 
 
+def _swatch_row(symbol_html: str, title: str, detail: str = "") -> str:
+    detail_html = (
+        f"<div style='color:#94A3B8;font-size:11px;line-height:1.25'>{detail}</div>"
+        if detail
+        else ""
+    )
+    return (
+        "<div style='display:flex;align-items:center;gap:10px;margin:6px 0'>"
+        f"<div style='flex:0 0 34px;display:flex;justify-content:center;align-items:center'>{symbol_html}</div>"
+        f"<div style='flex:1'><div style='color:#F1F5F9;font-size:12.5px;font-weight:500;line-height:1.2'>{title}</div>{detail_html}</div>"
+        "</div>"
+    )
+
+
+def _box_sym(bg: str, border: str = "#CBD5E1", dashed: bool = False) -> str:
+    style = "dashed" if dashed else "solid"
+    return (
+        f"<span style='display:inline-block;width:22px;height:14px;background:{bg};"
+        f"border:1.5px {style} {border};border-radius:2px'></span>"
+    )
+
+
+def _circle_sym(bg: str, border: str = "#FFFFFF") -> str:
+    return (
+        f"<span style='display:inline-block;width:13px;height:13px;background:{bg};"
+        f"border:2px solid {border};border-radius:50%'></span>"
+    )
+
+
+def _grad_sym(css_gradient: str) -> str:
+    return (
+        f"<span style='display:inline-block;width:30px;height:12px;background:{css_gradient};"
+        "border:1px solid #64748B;border-radius:2px'></span>"
+    )
+
+
+def render_references_popover_content(
+    *,
+    res: dict[str, Any] | None = None,
+    res2: dict[str, Any] | None = None,
+) -> None:
+    """Render full cartographic legend with exact geometric symbols and color ramps."""
+    m1_name = res["model_row"]["name"] if res else "Modelo 1"
+    m2_name = res2["model_row"]["name"] if res2 else "Modelo 2"
+
+    sections = [
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>CLASIFICACIÓN Y FOCOS</div>",
+        _swatch_row(_box_sym("rgba(0,180,255,0.85)", "#0077B6"), f"Inundación detectada ({m1_name})", "Agua nueva detectada sobre el área de interés"),
+        _swatch_row(_box_sym("rgba(15,61,145,0.92)", "#60A5FA"), "Agua permanente (JRC + MERIT)", "Ríos, lagos y cuerpos de agua permanentes"),
+        _swatch_row(_box_sym("rgba(168,85,247,0.82)", "#D8B4FE"), f"Inundación secundaria ({m2_name})", "Capa individual al comparar 2 modelos"),
+        _swatch_row(_circle_sym("#FF5722", "#FFFFFF"), "Focos críticos (Top 5)", "Polígonos inundados de mayor área (borde amarillo = enfocado)"),
+        _swatch_row(_box_sym("rgba(0,180,255,0.14)", "#00B4FF", dashed=True), "Área de interés (AOI)", "Polígono o encuadre analizado"),
+        "<hr style='border:0;border-top:1px solid #334155;margin:8px 0'>",
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>COMPARACIÓN Y VALIDACIÓN</div>",
+        _swatch_row(_box_sym("#008CFF", "#93C5FD"), "Consenso M1 y M2", "Ambos modelos detectan inundación"),
+        _swatch_row(_box_sym("#F97316", "#FDBA74"), f"Solo {m1_name}", "Detectado únicamente por el modelo principal"),
+        _swatch_row(_box_sym("#D946EF", "#F0ABFC"), f"Solo {m2_name}", "Detectado únicamente por el modelo secundario"),
+        _swatch_row(_box_sym("#22C55E", "#86EFAC"), "Ground Truth / TP (Acierto)", "Coincidencia exacta con LabelHand (Sen1Floods11)"),
+        _swatch_row(_box_sym("#EF4444", "#FCA5A5"), "FP (Falso positivo)", "Predicho como agua, etiquetado seco"),
+        _swatch_row(_box_sym("#FACC15", "#FEF08A"), "FN (Falso negativo)", "Agua real omitida por el modelo"),
+        "<hr style='border:0;border-top:1px solid #334155;margin:8px 0'>",
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>TERRENO, ÍNDICES Y CONFIANZA</div>",
+        _swatch_row(_grad_sym("linear-gradient(90deg,#B4EBFF,#0F4CFF)"), "Probabilidad / Confianza", "Celeste P = 0.25 → Azul profundo P ≥ 0.80"),
+        _swatch_row(_grad_sym("linear-gradient(90deg,#8C510A,#F5F5F5,#0066DC)"), "MNDWI / NDWI (Sentinel-2)", "Marrón seco (-0.5) → Blanco (0) → Azul agua (+0.5)"),
+        _swatch_row(_grad_sym("linear-gradient(90deg,#146EE0,#78D078,#E6A030)"), "HAND (Altura sobre drenaje)", "Azul 0 m (drenaje) → Verde → Ocre ≥ 25 m"),
+        _swatch_row(_box_sym("rgba(99,102,241,0.65)", "#818CF8"), "Zonas bajas (HAND < 2 m)", "Depresiones topográficas próximas al cauce"),
+        _swatch_row(_grad_sym("linear-gradient(90deg,#1EC85A,#E6D228,#DC2626)"), "Pendiente (Slope °)", "Verde 0° (plano) → Amarillo → Rojo ≥ 20°"),
+        _swatch_row(_grad_sym("linear-gradient(90deg,#D94646 0 33%,#22C55E 33% 66%,#3B82F6 66% 100%)"), "S1 SAR Falso Color", "R = VV · G = VH · B = VV − VH (radar todo-clima)"),
+    ]
+    st.markdown("".join(sections), unsafe_allow_html=True)
+
+
+def render_geopdf_export_section(
+    *,
+    res: dict[str, Any],
+    res2: dict[str, Any] | None,
+    key_prefix: str = "tools",
+) -> None:
+    """Interactive layer picker + on-demand ISO 32000 Georeferenced GeoPDF generator."""
+    sc = res["scene"]
+    m1_name = res["model_row"]["name"]
+    stem = f"{sc.scene_id}_{m1_name}"
+
+    available: dict[str, str] = {}
+    if sc.s2 is not None:
+        available["Sentinel-2 RGB Natural"] = "s2_rgb"
+    available["S1 SAR (Falso Color)"] = "s1_sar"
+    if res["post"].perm_water_mask is not None and res["post"].perm_water_mask.any():
+        available["Agua permanente"] = "perm_water"
+    available[f"Inundación {m1_name}"] = "flood_m1"
+    available["Focos críticos (Top 5)"] = "hotspots"
+    available["Probabilidad / Confianza"] = "proba"
+    if res2 is not None:
+        available[f"Inundación {res2['model_row']['name']}"] = "flood_m2"
+        available["Comparación M1 vs M2"] = "comparison"
+    if sc.s2 is not None:
+        available["MNDWI (Agua S2)"] = "mndwi"
+        available["NDWI (Agua S2)"] = "ndwi"
+    if sc.terrain is not None:
+        available["HAND (m)"] = "hand"
+        available["Zonas bajas (HAND < 2 m)"] = "low_hand"
+        available["Pendiente (Slope °)"] = "slope"
+    if sc.label is not None:
+        available["Errores (TP/FP/FN)"] = "error_map"
+
+    defaults = [
+        lbl
+        for lbl, k in available.items()
+        if k in ("s2_rgb" if sc.s2 is not None else "s1_sar", "perm_water", "flood_m1", "hotspots")
+    ]
+    if res2 is not None:
+        defaults = [lbl for lbl in defaults if available[lbl] != "flood_m1"]
+        defaults.append("Comparación M1 vs M2")
+
+    picked_labels = st.multiselect(
+        "Capas a incluir en el GeoPDF",
+        options=list(available.keys()),
+        default=defaults,
+        key=f"{key_prefix}_geopdf_layers",
+    )
+    active_keys = [available[lbl] for lbl in picked_labels]
+
+    op_label = st.session_state.get("mask_opacity_label", "85%")
+    op_val = {"40%": 0.40, "65%": 0.65, "85%": 0.85, "100%": 1.00}.get(op_label, 0.85)
+    cache_sig = (res.get("analysis_id"), res2.get("analysis_id") if res2 else None, tuple(active_keys), op_val)
+
+    if st.button("Generar GeoPDF para impresión", type="primary", width="stretch", key=f"{key_prefix}_gen_geopdf"):
+        if not active_keys:
+            st.warning("Selecciona al menos una capa.")
+        else:
+            with st.spinner("Generando GeoPDF georreferenciado (ISO 32000)..."):
+                pdf_bytes = build_geopdf_map(
+                    res,
+                    active_layers=active_keys,
+                    res2=res2,
+                    mask_opacity=op_val,
+                )
+            st.session_state[f"{key_prefix}_geopdf_bytes"] = pdf_bytes
+            st.session_state[f"{key_prefix}_geopdf_sig"] = cache_sig
+
+    if (
+        st.session_state.get(f"{key_prefix}_geopdf_sig") == cache_sig
+        and st.session_state.get(f"{key_prefix}_geopdf_bytes")
+    ):
+        st.download_button(
+            "Descargar GeoPDF (.pdf)",
+            data=st.session_state[f"{key_prefix}_geopdf_bytes"],
+            file_name=f"{stem}_mapa_geopdf.pdf",
+            mime="application/pdf",
+            width="stretch",
+            key=f"{key_prefix}_dl_geopdf",
+        )
+
+
 def render_tools_popover_content(
     *,
     res: dict[str, Any] | None,
@@ -49,12 +204,17 @@ def render_tools_popover_content(
     """Render operational GIS tools inside the top-bar `Herramientas` popover."""
     st.markdown("**Herramientas sobre la escena**")
     if res is None:
-        st.caption("Ejecuta primero una detección para habilitar el buffer UTM y los conectores GIS.")
+        st.caption("Ejecuta primero una detección para habilitar GeoPDF, buffer UTM y conectores GIS.")
         return
 
     sc = res["scene"]
     m_row = res["model_row"]
     stem = f"{sc.scene_id}_{m_row['name']}"
+
+    st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
+    render_geopdf_export_section(res=res, res2=res2, key_prefix="tools")
+
+    st.divider()
 
     st.markdown("**Buffer de seguridad (UTM)**")
     buf_m = st.select_slider(
