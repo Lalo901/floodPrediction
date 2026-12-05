@@ -490,3 +490,91 @@ def test_argenmap_basemap_and_curtain_control() -> None:
     assert "clipPath" in html
 
 
+def test_s2_mndwi_terrain_detector_and_s2_only_geopdf(tmp_path) -> None:
+    import numpy as np
+
+    from core.analytics import compute_scene_reliability_badge
+    from core.exports_gis import build_geopdf_map, format_model_display_name
+    from core.optical import ensure_optical_model_registered, predict_s2_mndwi_terrain
+
+    # 6-band Sentinel-2 synthetic chip: [B2, B3, B4, B8, B11, B12]
+    h, w = 48, 48
+    s2 = np.full((6, h, w), 2500.0, dtype=np.float32)  # dry soil default
+    s2[1] = 1200.0  # B3 green
+    s2[3] = 2800.0  # B8 NIR (vegetation/dry high)
+    s2[4] = 2600.0  # B11 SWIR1 (dry high)
+
+    # Low-HAND flooded zone: high B3, very low B8/B11 -> strong positive MNDWI & NDWI
+    s2[1, 10:22, 10:22] = 1600.0
+    s2[3, 10:22, 10:22] = 400.0
+    s2[4, 10:22, 10:22] = 300.0
+
+    # Cloud-masked pixels (NaN) -> must be excluded from valid_mask
+    s2[:, 0:6, 0:6] = np.nan
+
+    # High-elevation shadow zone (same optical signature as water, but HAND=40m -> must be suppressed!)
+    s2[1, 30:40, 30:40] = 1600.0
+    s2[3, 30:40, 30:40] = 400.0
+    s2[4, 30:40, 30:40] = 300.0
+
+    terrain = np.zeros((4, h, w), dtype=np.float32)
+    terrain[0] = 1.5  # flat slope
+    terrain[1] = 1.0  # low HAND
+    terrain[1, 30:40, 30:40] = 40.0  # elevated hill -> shadow suppression
+
+    proba, mask, vm = predict_s2_mndwi_terrain(s2, terrain=terrain)
+    assert np.all(~vm[0:6, 0:6])
+    assert np.all(mask[10:22, 10:22] == 1)
+    assert np.all(proba[10:22, 10:22] >= 0.80)
+    assert np.all(mask[30:40, 30:40] == 0), "High-HAND shadow false positives must be blocked!"
+    assert np.all(mask[24:28, 10:20] == 0), "Dry pixels must remain 0!"
+
+    # SQLite registration & reliability badge
+    reg_row = ensure_optical_model_registered(tmp_path / "opt.db")
+    assert reg_row["name"] == "s2_mndwi_terrain"
+    assert reg_row["config"] == "S2_only"
+    assert format_model_display_name(reg_row) == "Sentinel-2 Óptico (MNDWI + Terreno)"
+    assert compute_scene_reliability_badge("S2_only", cloud_pct=0.5)["level"] == "high"
+    assert compute_scene_reliability_badge("S2_only", cloud_pct=42.0)["level"] == "warning"
+
+    # GeoPDF works cleanly with s1=None (optical-only scene)
+    res_s2 = {
+        "analysis_id": 102,
+        "scene": SimpleNamespace(
+            scene_id="gee_s2_2025-05-22",
+            event_name="Polígono GEE (Sentinel-2)",
+            source="gee_s2",
+            s1=None,
+            s2=s2,
+            terrain=terrain,
+            label=None,
+            s1_date=None,
+            s2_date="2025-05-22",
+            bounds_wgs84=(-59.012, -34.176, -58.957, -34.148),
+            polygon_geojson=None,
+        ),
+        "model_row": reg_row,
+        "valid_mask": vm,
+        "proba": proba,
+        "post": SimpleNamespace(flood_mask=mask, perm_water_mask=None, raw_water_mask=mask),
+        "summary": {
+            "aoi_ha": 813.0,
+            "flooded_ha": 45.2,
+            "perm_water_ha": 20.0,
+            "flood_polygon_count": 2,
+            "flooded_pct_of_valid": 5.6,
+            "confidence": {"high_conf_ha": 42.0, "high_conf_pct": 92.9, "moderate_conf_ha": 3.2},
+            "hotspots": [{"foco": "#1", "area_ha": 35.0, "lat": -34.160, "lon": -58.985}],
+        },
+        "live_metrics": None,
+    }
+    pdf_bytes = build_geopdf_map(
+        res_s2,
+        active_layers=["s2_rgb", "flood_m1", "hotspots"],
+        place_name="Zárate, Buenos Aires, Argentina",
+        include_basemap=False,
+    )
+    assert pdf_bytes.startswith(b"%PDF-") and b"/VP" in pdf_bytes
+
+
+

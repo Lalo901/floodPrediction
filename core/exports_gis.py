@@ -252,6 +252,8 @@ def format_model_display_name(model_row: dict[str, Any]) -> str:
     name = str(model_row.get("name") or "").strip()
     cfg = str(model_row.get("config") or "").strip()
     low = name.lower()
+    if low == "s2_mndwi_terrain" or cfg == "S2_only":
+        return "Sentinel-2 Óptico (MNDWI + Terreno)"
     if low == "lightgbm_s1_only" or cfg == "S1_only":
         return "LightGBM (Solo SAR S1)"
     for prefix, pretty in _MODEL_FAMILY_LABELS.items():
@@ -768,7 +770,7 @@ def build_geopdf_map(
     if "s2_rgb" in active_layers and sc.s2 is not None:
         _paste_roi_layer(render_s2_rgb_rgba(sc.s2, valid_mask=valid_mask), 1.0)
         legend_entries.append({"kind": "box", "color": "#4B7A47", "label": "Sentinel-2 RGB Natural"})
-    if "s1_sar" in active_layers:
+    if "s1_sar" in active_layers and sc.s1 is not None:
         _paste_roi_layer(render_s1_rgba(sc.s1, valid_mask=valid_mask), 0.92)
         legend_entries.append(
             {"kind": "gradient", "colors": ["#111827", "#6B7280", "#F9FAFB"], "label": "S1 SAR (Oscuro=agua · Claro=urbano)"}
@@ -890,7 +892,7 @@ def build_geopdf_map(
         loc_label = (place_name or "").strip()
         if not loc_label:
             ev = (sc.event_name or "").strip()
-            if ev and ev not in ("Polígono GEE en vivo", "Custom GeoTIFF"):
+            if ev and ev not in ("Polígono GEE en vivo", "Polígono GEE (Sentinel-2)", "Custom GeoTIFF"):
                 loc_label = ev
             else:
                 loc_label = f"{(rs + rn) / 2:.3f}, {(rw + re_) / 2:.3f}"

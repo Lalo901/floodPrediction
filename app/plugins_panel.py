@@ -158,7 +158,8 @@ def render_geopdf_export_section(
     available["Focos críticos (Top 5)"] = "hotspots"
     if sc.s2 is not None:
         available["Sentinel-2 RGB Natural"] = "s2_rgb"
-    available["S1 SAR (Radar VV/VH)"] = "s1_sar"
+    if sc.s1 is not None:
+        available["S1 SAR (Radar VV/VH)"] = "s1_sar"
     available["Probabilidad / Confianza"] = "proba"
     if res2 is not None:
         available[f"Inundación {res2['model_row']['name']}"] = "flood_m2"

@@ -173,6 +173,33 @@ def compute_scene_reliability_badge(
     uncertain_area_pct: float = 0.0,
 ) -> dict[str, str]:
     """Classify operational confidence level for decision-makers."""
+    if config_used == "S2_only":
+        if cloud_pct is not None and cloud_pct > 35.0:
+            return {
+                "level": "warning",
+                "title": f"Advertencia: Sentinel-2 óptico con nubosidad elevada ({cloud_pct:.1f}% · override activo)",
+                "detail": (
+                    "Detección óptica independiente (MNDWI/NDWI + HAND/Slope). "
+                    "Los píxeles cubiertos por nubes quedan enmascarados sin detección óptica."
+                ),
+            }
+        if cloud_pct is None or cloud_pct <= 15.0:
+            return {
+                "level": "high",
+                "title": "Alta confiabilidad óptica (Sentinel-2 despejado: MNDWI + Terreno)",
+                "detail": (
+                    "Escena óptica independiente de 10 m con baja nubosidad, "
+                    "filtrada físicamente con HAND y Pendiente."
+                ),
+            }
+        return {
+            "level": "medium",
+            "title": f"Modo óptico Sentinel-2 ({cloud_pct:.1f}% nubes · MNDWI + Terreno)",
+            "detail": (
+                "Detección por índices espectrales de agua (MNDWI/NDWI) y terreno; "
+                "los sectores bajo nube quedan enmascarados."
+            ),
+        }
     if config_used == "B" and cloud_pct is not None and cloud_pct > 35.0:
         return {
             "level": "warning",

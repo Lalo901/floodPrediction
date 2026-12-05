@@ -47,9 +47,9 @@ class SceneBundle:
     """Aligned multi-sensor scene ready for FloodModel inference and Folium display."""
 
     scene_id: str
-    source: str  # offline | upload | gee
+    source: str  # offline | upload | gee | gee_s2
     event_name: str | None
-    s1: np.ndarray  # (2, H, W) float32 VV, VH in dB
+    s1: np.ndarray | None  # (2, H, W) float32 VV, VH in dB (None for optical-only scenes)
     profile: dict[str, Any]
     bounds_wgs84: tuple[float, float, float, float]  # (west, south, east, north)
     event_id: int | None = None
@@ -204,11 +204,12 @@ def save_scene_as_demo_stack(scene: SceneBundle, stack_name: str | None = None) 
     base_prof = scene.profile.copy()
     base_prof.update(driver="GTiff", compress="deflate", nodata=None)
 
-    s1_prof = base_prof.copy()
-    s1_prof.update(count=2, dtype="float32")
-    with rasterio.open(DEMO_STACKS_DIR / f"{stem}_S1Hand.tif", "w", **s1_prof) as dst:
-        dst.write(scene.s1.astype(np.float32))
-        dst.descriptions = ("VV", "VH")
+    if scene.s1 is not None:
+        s1_prof = base_prof.copy()
+        s1_prof.update(count=2, dtype="float32")
+        with rasterio.open(DEMO_STACKS_DIR / f"{stem}_S1Hand.tif", "w", **s1_prof) as dst:
+            dst.write(scene.s1.astype(np.float32))
+            dst.descriptions = ("VV", "VH")
 
     if scene.terrain is not None:
         t_prof = base_prof.copy()
@@ -654,3 +655,157 @@ def fetch_gee_scene(
         orbit=orbit,
         cloud_pct=cloud_pct,
     )
+
+
+def list_gee_s2_scenes(
+    polygon_geojson: dict[str, Any],
+    start_date: str,
+    end_date: str,
+    *,
+    max_cloud_pct: float = 50.0,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    """List independent Sentinel-2 L1C acquisitions intersecting a polygon (`<= max_cloud_pct` tile clouds)."""
+    import ee
+
+    if not init_gee():
+        return []
+
+    geom = ee.Geometry(polygon_geojson)
+    col = (
+        ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+        .filterBounds(geom)
+        .filterDate(start_date, end_date)
+        .filter(ee.Filter.lte("CLOUDY_PIXEL_PERCENTAGE", float(max_cloud_pct)))
+        .sort("system:time_start", False)
+        .limit(limit * 2)
+    )
+    info = col.getInfo()
+    by_date: dict[str, dict[str, Any]] = {}
+    for feat in info.get("features", []):
+        props = feat.get("properties", {})
+        ts_ms = props.get("system:time_start")
+        date_str = (
+            datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).strftime("%Y-%m-%d")
+            if ts_ms
+            else ""
+        )
+        if not date_str:
+            continue
+        tile_cloud = round(float(props.get("CLOUDY_PIXEL_PERCENTAGE", 100.0)), 1)
+        prev = by_date.get(date_str)
+        if prev is None or tile_cloud < prev["cloud_pct_tile"]:
+            by_date[date_str] = {
+                "date": date_str,
+                "sensor": "S2",
+                "orbit": "Óptico",
+                "cloud_pct_tile": tile_cloud,
+                "scene_id": feat.get("id", ""),
+            }
+    return sorted(by_date.values(), key=lambda x: x["date"], reverse=True)[:limit]
+
+
+def fetch_gee_s2_only_scene(
+    polygon_geojson: dict[str, Any],
+    s2_date: str,
+    *,
+    max_side_km: float = 20.0,
+    max_area_km2: float = 400.0,
+    target_res_m: float = 10.0,
+    max_dim_px: int = 1024,
+) -> SceneBundle:
+    """Fetch a polygon-clipped independent Sentinel-2 L1C (Cloud Score+ masked) + Terrain scene from GEE."""
+    import ee
+
+    if not init_gee():
+        raise RuntimeError("Google Earth Engine no está autenticado en este entorno.")
+
+    poly = shape(polygon_geojson)
+    gdf = gpd.GeoDataFrame(geometry=[poly], crs="EPSG:4326")
+    utm = gdf.estimate_utm_crs()
+    bounds_m = gdf.to_crs(utm).total_bounds
+    width_km = (bounds_m[2] - bounds_m[0]) / 1000.0
+    height_km = (bounds_m[3] - bounds_m[1]) / 1000.0
+    bbox_area_km2 = width_km * height_km
+    if width_km > max_side_km or height_km > max_side_km or bbox_area_km2 > max_area_km2:
+        raise ValueError(
+            f"El polígono mide {width_km:.1f}×{height_km:.1f} km ({bbox_area_km2:.0f} km²). "
+            f"Máximo permitido en este modo: {max_side_km:.0f} km/lado y {max_area_km2:.0f} km²."
+        )
+
+    west, south, east, north = poly.bounds
+    width_px = int(np.clip(round((width_km * 1000.0) / target_res_m), 64, max_dim_px))
+    height_px = int(np.clip(round((height_km * 1000.0) / target_res_m), 64, max_dim_px))
+    eff_res_m = max((width_km * 1000.0) / width_px, (height_km * 1000.0) / height_px)
+
+    transform = from_bounds(west, south, east, north, width_px, height_px)
+    profile = {
+        "driver": "GTiff",
+        "width": width_px,
+        "height": height_px,
+        "count": 6,
+        "dtype": "float32",
+        "crs": rasterio.crs.CRS.from_epsg(4326),
+        "transform": transform,
+    }
+
+    inside_poly = rasterize(
+        [(poly, 1)],
+        out_shape=(height_px, width_px),
+        transform=transform,
+        fill=0,
+        dtype="uint8",
+    ).astype(bool)
+
+    ee_geom = ee.Geometry(polygon_geojson)
+    day_str = s2_date[:10]
+    next_day = (datetime.strptime(day_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    s2_col = (
+        ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+        .filterBounds(ee_geom)
+        .filterDate(day_str, next_day)
+        .sort("CLOUDY_PIXEL_PERCENTAGE")
+    )
+    if s2_col.size().getInfo() == 0:
+        raise ValueError(f"No se encontró imagen Sentinel-2 para el {day_str} en esta zona.")
+
+    s2_img = s2_col.select(S2_SIX_BANDS).mosaic().toFloat()
+    cs_col = (
+        ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
+        .filterBounds(ee_geom)
+        .filterDate(day_str, next_day)
+    )
+    cs_img = cs_col.select("cs_cdf").mosaic().unmask(1.0).rename("cs_cdf")
+    s2_and_cs = ee.Image.cat([s2_img, cs_img]).toFloat()
+    s2_raw = _ee_compute_pixels(s2_and_cs, profile)
+    s2 = s2_raw[:6]
+    cs_cdf = s2_raw[6]
+
+    cloudy = cs_cdf < CLOUD_SCORE_THRESHOLD
+    poly_px = max(int(inside_poly.sum()), 1)
+    cloud_pct = round(100.0 * float((cloudy & inside_poly).sum()) / poly_px, 1)
+    s2[:, cloudy | (~inside_poly)] = np.nan
+
+    terrain = fetch_gee_terrain_for_profile(profile, pixel_res_m=eff_res_m)
+    perm_water = ((terrain[3] > 0.5) & inside_poly).astype(np.uint8)
+    terrain[:, ~inside_poly] = np.nan
+
+    return SceneBundle(
+        scene_id=f"gee_s2_{day_str}",
+        source="gee_s2",
+        event_name="Polígono GEE (Sentinel-2)",
+        polygon_geojson=polygon_geojson,
+        s1=None,
+        s2=s2,
+        terrain=terrain,
+        perm_water=perm_water,
+        label=None,
+        profile=profile,
+        bounds_wgs84=(float(west), float(south), float(east), float(north)),
+        s1_date=None,
+        s2_date=day_str,
+        orbit="Óptico",
+        cloud_pct=cloud_pct,
+    )
+

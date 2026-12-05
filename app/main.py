@@ -62,9 +62,11 @@ from core.data import (
     SceneBundle,
     SlidingWindowRateLimiter,
     build_bbox_polygon_around_point,
+    fetch_gee_s2_only_scene,
     fetch_gee_scene,
     gee_is_configured,
     list_gee_s1_scenes,
+    list_gee_s2_scenes,
     list_offline_chips,
     load_offline_scene,
     load_uploaded_geotiff,
@@ -80,6 +82,11 @@ from core.db import (
 )
 from core.geocoding import geocode_place
 from core.metrics import compute_binary_metrics
+from core.optical import (
+    OPTICAL_MODEL_NAME,
+    ensure_optical_model_registered,
+    predict_s2_mndwi_terrain,
+)
 from core.postproc import export_raster_geotiff, export_vector, run_postprocessing
 from core.registry import list_models, load_model
 
@@ -382,12 +389,13 @@ def _get_cached_result_overlays(
     scene: SceneBundle = res["scene"]
     vm = res["valid_mask"]
     urls: dict[str, str] = {
-        "s1": rgba_to_data_url(render_s1_rgba(scene.s1, valid_mask=vm)),
         "flood1": rgba_to_data_url(
             render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=215)
         ),
         "proba": rgba_to_data_url(render_probability_rgba(res["proba"], vm)),
     }
+    if scene.s1 is not None:
+        urls["s1"] = rgba_to_data_url(render_s1_rgba(scene.s1, valid_mask=vm))
     if scene.s2 is not None:
         urls["s2"] = rgba_to_data_url(render_s2_rgb_rgba(scene.s2, valid_mask=vm))
         urls["mndwi"] = rgba_to_data_url(render_water_index_rgba(scene.s2, index="mndwi", valid_mask=vm))
@@ -445,17 +453,22 @@ def _build_result_map(
     urls = _get_cached_result_overlays(res, res2=res2)
     op = max(0.30, min(float(mask_opacity), 1.0))
 
-    folium.raster_layers.ImageOverlay(
-        image=urls["s1"],
-        bounds=img_bounds,
-        name="S1 SAR (Radar VV/VH)",
-        opacity=0.80,
-        show=False,
-    ).add_to(m)
+    if "s1" in urls:
+        folium.raster_layers.ImageOverlay(
+            image=urls["s1"],
+            bounds=img_bounds,
+            name="S1 SAR (Radar VV/VH)",
+            opacity=0.80,
+            show=False,
+        ).add_to(m)
 
     if "s2" in urls:
         folium.raster_layers.ImageOverlay(
-            image=urls["s2"], bounds=img_bounds, name="S2 RGB Natural", opacity=0.85, show=False
+            image=urls["s2"],
+            bounds=img_bounds,
+            name="S2 RGB Natural",
+            opacity=0.88,
+            show=("s1" not in urls),
         ).add_to(m)
         folium.raster_layers.ImageOverlay(
             image=urls["mndwi"], bounds=img_bounds, name="MNDWI (Agua S2)", opacity=0.80, show=False
@@ -727,12 +740,21 @@ def _run_analysis_pipeline(
     existing_gpkg: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
-    model = _cached_load_model(model_row["name"])
-    proba, raw_mask, valid_mask = model.predict(
-        scene.s1,
-        terrain=scene.terrain,
-        s2=scene.s2,
-    )
+    if model_row["name"] == OPTICAL_MODEL_NAME or model_row.get("config") == "S2_only":
+        if scene.s2 is None:
+            raise ValueError("El detector óptico `s2_mndwi_terrain` requiere bandas Sentinel-2.")
+        proba, raw_mask, valid_mask = predict_s2_mndwi_terrain(
+            scene.s2,
+            terrain=scene.terrain,
+            threshold=float(model_row.get("threshold") or 0.50),
+        )
+    else:
+        model = _cached_load_model(model_row["name"])
+        proba, raw_mask, valid_mask = model.predict(
+            scene.s1,
+            terrain=scene.terrain,
+            s2=scene.s2,
+        )
     post = run_postprocessing(
         raw_mask,
         valid_mask=valid_mask,
@@ -993,6 +1015,8 @@ def _render_data_panel(
 
     eligible_models = []
     for m in models:
+        if m["config"] == "S2_only":
+            continue
         if m["config"] == "B" and selected_scene is not None and not config_b_ok:
             continue
         if m["config"] in ("A", "B") and selected_scene is not None and selected_scene.terrain is None:
@@ -1160,17 +1184,31 @@ def _render_map_workspace(
             disabled=(poly_too_big or "gee_polygon" not in st.session_state),
             width="stretch",
             key="gee_search_btn",
-            help="Indexa pasadas Sentinel-1 (ancla todo-clima) y al descargar empareja automáticamente Sentinel-2 (±3 días, Cloud Score+) y terreno.",
+            help=(
+                "Busca pasadas Sentinel-1 (SAR todo-clima + S2 ±3d) y también fechas independientes de "
+                "Sentinel-2 óptico (<= 50% nubes) cuando no hubo pasada de radar ese día."
+            ),
         ):
             try:
-                with st.spinner("Consultando catálogo Sentinel-1 (ancla S1 + S2) en GEE..."):
-                    st.session_state["gee_scenes"] = list_gee_s1_scenes(
+                with st.spinner("Consultando catálogos Sentinel-1 (SAR) y Sentinel-2 (Óptico <=50% nubes) en GEE..."):
+                    s1_hits = list_gee_s1_scenes(
                         st.session_state["gee_polygon"],
                         start_d.strftime("%Y-%m-%d"),
                         end_d.strftime("%Y-%m-%d"),
                     )
+                    for item in s1_hits:
+                        item["sensor"] = "S1"
+                    s2_hits = list_gee_s2_scenes(
+                        st.session_state["gee_polygon"],
+                        start_d.strftime("%Y-%m-%d"),
+                        end_d.strftime("%Y-%m-%d"),
+                        max_cloud_pct=50.0,
+                    )
+                    combined = s1_hits + s2_hits
+                    combined.sort(key=lambda x: (x["date"], 1 if x.get("sensor") == "S1" else 0), reverse=True)
+                    st.session_state["gee_scenes"] = combined
                 if not st.session_state["gee_scenes"]:
-                    st.info("No se encontraron escenas satelitales en ese rango de fechas.")
+                    st.info("No se encontraron escenas Sentinel-1 ni Sentinel-2 (<=50% nubes) en ese rango de fechas.")
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Error consultando GEE: {exc}")
 
@@ -1223,15 +1261,27 @@ def _render_map_workspace(
                     f"Cuota GEE compartida: {gee_limiter.remaining()}/{gee_limiter.max_calls} "
                     "descargas disponibles en esta ventana de 10 min."
                 )
-            s_pick, s_run = st.columns([2.2, 1.4], vertical_alignment="bottom")
-            scene_opts = {f"{s['date']} ({s['orbit']})": s for s in scenes_found}
-            pick = s_pick.selectbox("Escena satelital (S1 + S2 ±3d)", list(scene_opts.keys()), key="gee_pick_sc")
+            s_pick, s_run = st.columns([2.35, 1.25], vertical_alignment="bottom")
+            scene_opts: dict[str, dict[str, Any]] = {}
+            for s in scenes_found:
+                if s.get("sensor") == "S2":
+                    lbl = f"{s['date']} · S2 Óptico ({s.get('cloud_pct_tile', 0.0):.0f}% nubes tile · MNDWI+Terreno)"
+                else:
+                    lbl = f"{s['date']} · S1 SAR ({s['orbit']}) + S2 ±3d"
+                scene_opts[lbl] = s
+            pick = s_pick.selectbox("Escena satelital disponible (S1 SAR y S2 Óptico)", list(scene_opts.keys()), key="gee_pick_sc")
+            picked_meta = scene_opts[pick]
+            if picked_meta.get("sensor") == "S2":
+                st.caption(
+                    "Escena óptica independiente (sin pasada Sentinel-1 ese día): se aplicará el detector "
+                    "**`s2_mndwi_terrain`** (MNDWI/NDWI + HAND/Slope), deshabilitando los modelos SAR."
+                )
             allow_s2_override = st.checkbox(
                 "Permitir Sentinel-2 con nubes 35%–50% (con advertencia · máx. absoluto 50%)",
                 value=False,
                 key="gee_s2_cloud_override",
                 help=(
-                    "Por defecto Config B exige <= 35% de nubes en S2. Al activar esta opción se permite "
+                    "Por defecto Sentinel-2 exige <= 35% de nubes en el polígono. Al activar esta opción se permite "
                     "usar Sentinel-2 hasta un 50% de nubosidad mostrando advertencia operativa."
                 ),
             )
@@ -1247,40 +1297,67 @@ def _render_map_workspace(
                         return
                 sc_meta = scene_opts[pick]
                 try:
-                    with st.spinner("Descargando S1 + Slope/HAND + S2 (Cloud Score+) desde GEE..."):
-                        gee_bundle = fetch_gee_scene(
-                            st.session_state["gee_polygon"],
-                            s1_date=sc_meta["date"],
-                            orbit=sc_meta["orbit"],
-                            max_side_km=max_side_km,
-                            max_area_km2=max_area_km2,
-                        )
-                        lag = compute_s1_s2_lag_days(gee_bundle.s1_date, gee_bundle.s2_date)
-                        b_ok, b_msg = check_config_b_eligibility(
-                            gee_bundle.s2 is not None,
-                            gee_bundle.cloud_pct,
-                            lag,
-                            allow_cloudy_override=allow_s2_override,
-                            override_max_cloud_pct=50.0,
-                        )
-                        if b_ok and gee_bundle.cloud_pct is not None and gee_bundle.cloud_pct > 35.0:
-                            st.warning(b_msg)
-                        m1_run = _resolve_model_for_live_scene(chosen_model, models, b_ok, b_msg)
-                        st.session_state["geo_target"] = None
-                        st.session_state["last_result"] = _run_analysis_pipeline(
-                            gee_bundle, m1_run, median_size, min_area_ha, remove_perm
-                        )
-                        if chosen_model_2 is not None:
-                            m2_run = _resolve_model_for_live_scene(chosen_model_2, models, b_ok, b_msg)
-                            st.session_state["last_result_2"] = (
-                                _run_analysis_pipeline(
-                                    gee_bundle, m2_run, median_size, min_area_ha, remove_perm
-                                )
-                                if m2_run["name"] != m1_run["name"]
-                                else None
+                    if sc_meta.get("sensor") == "S2":
+                        with st.spinner("Descargando Sentinel-2 (Cloud Score+) + Slope/HAND desde GEE..."):
+                            gee_bundle = fetch_gee_s2_only_scene(
+                                st.session_state["gee_polygon"],
+                                s2_date=sc_meta["date"],
+                                max_side_km=max_side_km,
+                                max_area_km2=max_area_km2,
                             )
-                        else:
+                            s2_ok, s2_msg = check_config_b_eligibility(
+                                True,
+                                gee_bundle.cloud_pct,
+                                s1_s2_lag_days=0,
+                                allow_cloudy_override=allow_s2_override,
+                                override_max_cloud_pct=50.0,
+                            )
+                            if not s2_ok:
+                                st.warning(s2_msg)
+                                return
+                            if gee_bundle.cloud_pct is not None and gee_bundle.cloud_pct > 35.0:
+                                st.warning(s2_msg)
+                            opt_model_row = ensure_optical_model_registered(DEFAULT_DB_PATH)
+                            st.session_state["geo_target"] = None
+                            st.session_state["last_result"] = _run_analysis_pipeline(
+                                gee_bundle, opt_model_row, median_size, min_area_ha, remove_perm
+                            )
                             st.session_state["last_result_2"] = None
+                    else:
+                        with st.spinner("Descargando S1 + Slope/HAND + S2 (Cloud Score+) desde GEE..."):
+                            gee_bundle = fetch_gee_scene(
+                                st.session_state["gee_polygon"],
+                                s1_date=sc_meta["date"],
+                                orbit=sc_meta["orbit"],
+                                max_side_km=max_side_km,
+                                max_area_km2=max_area_km2,
+                            )
+                            lag = compute_s1_s2_lag_days(gee_bundle.s1_date, gee_bundle.s2_date)
+                            b_ok, b_msg = check_config_b_eligibility(
+                                gee_bundle.s2 is not None,
+                                gee_bundle.cloud_pct,
+                                lag,
+                                allow_cloudy_override=allow_s2_override,
+                                override_max_cloud_pct=50.0,
+                            )
+                            if b_ok and gee_bundle.cloud_pct is not None and gee_bundle.cloud_pct > 35.0:
+                                st.warning(b_msg)
+                            m1_run = _resolve_model_for_live_scene(chosen_model, models, b_ok, b_msg)
+                            st.session_state["geo_target"] = None
+                            st.session_state["last_result"] = _run_analysis_pipeline(
+                                gee_bundle, m1_run, median_size, min_area_ha, remove_perm
+                            )
+                            if chosen_model_2 is not None:
+                                m2_run = _resolve_model_for_live_scene(chosen_model_2, models, b_ok, b_msg)
+                                st.session_state["last_result_2"] = (
+                                    _run_analysis_pipeline(
+                                        gee_bundle, m2_run, median_size, min_area_ha, remove_perm
+                                    )
+                                    if m2_run["name"] != m1_run["name"]
+                                    else None
+                                )
+                            else:
+                                st.session_state["last_result_2"] = None
                 except (ValueError, RuntimeError) as exc:
                     st.error(str(exc))
                 except Exception as exc:  # noqa: BLE001
