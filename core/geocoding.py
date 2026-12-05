@@ -11,6 +11,7 @@ from typing import Any
 import requests
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 USER_AGENT = "FloodMapperMVP/1.0 (https://github.com/Lalo901/floodPrediction)"
 _COORD_RE = re.compile(
     r"^\s*([+-]?\d{1,2}(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d{1,3}(?:\.\d+)?)\s*$"
@@ -121,3 +122,60 @@ def geocode_place(
             }
         )
     return results
+
+
+def reverse_geocode_place(
+    lat: float,
+    lon: float,
+    *,
+    timeout_s: float = 5.0,
+) -> str | None:
+    """Resolve a concise human-readable place name (e.g. `Zárate, Buenos Aires, Argentina`)
+    from WGS84 coordinates via OpenStreetMap Nominatim. Returns `None` on network errors."""
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    try:
+        resp = requests.get(
+            NOMINATIM_REVERSE_URL,
+            params={
+                "lat": f"{lat:.6f}",
+                "lon": f"{lon:.6f}",
+                "format": "jsonv2",
+                "zoom": 10,
+                "addressdetails": 1,
+            },
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "es,en"},
+            timeout=timeout_s,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+
+    addr = data.get("address") if isinstance(data, dict) else None
+    if not isinstance(addr, dict):
+        return None
+
+    locality = (
+        addr.get("city")
+        or addr.get("town")
+        or addr.get("municipality")
+        or addr.get("village")
+        or addr.get("county")
+        or addr.get("state_district")
+    )
+    # Strip Argentine administrative prefixes like "Partido de " or "Departamento "
+    if isinstance(locality, str):
+        locality = re.sub(r"^(?:Partido|Departamento|Municipio)\s+de\s+", "", locality.strip(), flags=re.IGNORECASE)
+
+    state = addr.get("state") or addr.get("province") or addr.get("region")
+    country = addr.get("country")
+
+    parts: list[str] = []
+    for p in (locality, state, country):
+        if isinstance(p, str):
+            clean = p.strip()
+            if clean and clean.lower() not in [x.lower() for x in parts]:
+                parts.append(clean)
+    return ", ".join(parts) if parts else None
+

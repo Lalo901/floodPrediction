@@ -326,7 +326,11 @@ def test_terrain_layers_respect_valid_mask() -> None:
 def test_build_geopdf_map_is_valid_iso32000_geopdf() -> None:
     import numpy as np
 
-    from core.exports_gis import build_geopdf_map
+    from core.exports_gis import build_geopdf_map, format_model_display_name
+
+    assert format_model_display_name({"name": "rf_A", "config": "A"}) == "Random Forest A (SAR + Terreno)"
+    assert format_model_display_name({"name": "deeplabv3plus_B", "config": "B"}) == "DeepLabV3+ B (SAR + Óptico + Terreno)"
+    assert format_model_display_name({"name": "lightgbm_S1_only", "config": "S1_only"}) == "LightGBM (Solo SAR S1)"
 
     h, w = 64, 64
     vm = np.zeros((h, w), dtype=bool)
@@ -342,29 +346,30 @@ def test_build_geopdf_map_is_valid_iso32000_geopdf() -> None:
     res = {
         "analysis_id": 99,
         "scene": SimpleNamespace(
-            scene_id="Bolivia_test",
-            event_name="Bolivia",
-            source="offline",
+            scene_id="gee_2025-05-15",
+            event_name="Polígono GEE en vivo",
+            source="gee",
             s1=s1,
             s2=None,
             terrain=terrain,
             label=None,
-            s1_date="2018-02-15",
-            s2_date=None,
-            bounds_wgs84=(-64.95, -14.85, -64.85, -14.75),
+            s1_date="2025-05-15",
+            s2_date="2025-05-12",
+            bounds_wgs84=(-59.012, -34.176, -58.957, -34.148),
+            polygon_geojson=None,
         ),
         "model_row": {"name": "rf_A", "config": "A"},
         "valid_mask": vm,
         "proba": proba,
         "post": SimpleNamespace(flood_mask=flood_mask, perm_water_mask=None, raw_water_mask=flood_mask),
         "summary": {
-            "aoi_ha": 1000.0,
+            "aoi_ha": 813.0,
             "flooded_ha": 120.5,
-            "perm_water_ha": 10.0,
+            "perm_water_ha": 26.5,
             "flood_polygon_count": 3,
-            "flooded_pct_of_valid": 12.1,
+            "flooded_pct_of_valid": 14.8,
             "confidence": {"high_conf_ha": 110.0, "high_conf_pct": 91.3, "moderate_conf_ha": 10.5},
-            "hotspots": [{"foco": "#1", "area_ha": 80.0, "lat": -14.80, "lon": -64.90}],
+            "hotspots": [{"foco": "#1", "area_ha": 80.0, "lat": -34.160, "lon": -58.985}],
         },
         "live_metrics": None,
     }
@@ -372,7 +377,67 @@ def test_build_geopdf_map_is_valid_iso32000_geopdf() -> None:
         res,
         active_layers=["s1_sar", "hand", "slope", "flood_m1", "hotspots"],
         mask_opacity=0.85,
+        place_name="Zárate, Buenos Aires, Argentina",
+        include_basemap=False,
     )
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 5_000
     assert b"/VP" in pdf_bytes and b"/Measure" in pdf_bytes and b"/GCS" in pdf_bytes
+
+
+def test_reverse_geocode_place_strips_partido_prefix(monkeypatch) -> None:
+    from core import geocoding
+
+    class _FakeRev:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "address": {
+                    "county": "Partido de Zárate",
+                    "state": "Buenos Aires",
+                    "country": "Argentina",
+                }
+            }
+
+    monkeypatch.setattr(geocoding.requests, "get", lambda *a, **kw: _FakeRev())
+    assert geocoding.reverse_geocode_place(-34.162, -58.984) == "Zárate, Buenos Aires, Argentina"
+
+
+def test_load_uploaded_geotiff_rejects_output_mask_and_masks_nodata() -> None:
+    import numpy as np
+    import rasterio
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_bounds
+
+    from core.data import load_uploaded_geotiff
+
+    tf = from_bounds(-62.41, -38.72, -62.35, -38.69, 32, 32)
+    prof = {"driver": "GTiff", "height": 32, "width": 32, "count": 2, "dtype": "float32", "crs": "EPSG:4326", "transform": tf}
+
+    # 1. Exported output mask (proba [0..1] + binary mask {0, 1, 255}) must be rejected cleanly
+    with MemoryFile() as mf:
+        with mf.open(**prof) as dst:
+            dst.write(np.full((32, 32), 0.25, dtype=np.float32), 1)
+            dst.write(np.zeros((32, 32), dtype=np.float32), 2)
+        out_bytes = mf.read()
+    with pytest.raises(ValueError, match="máscara de salida"):
+        load_uploaded_geotiff(out_bytes, filename="gee_2025-03-10_rf_A_20261205.tif")
+
+    # 2. Real Sentinel-1 VV/VH dB GeoTIFF with numeric nodata & zero border must mask to NaN
+    s1_raw = np.full((2, 32, 32), -14.5, dtype=np.float32)
+    s1_raw[:, :4, :] = -9999.0
+    s1_raw[:, -4:, :] = 0.0
+    with MemoryFile() as mf:
+        with mf.open(**{**prof, "nodata": -9999.0}) as dst:
+            dst.write(s1_raw)
+        s1_bytes = mf.read()
+
+    sc = load_uploaded_geotiff(s1_bytes, filename="S1_bahia_2025-03-10.tif")
+    assert sc.s1_date == "2025-03-10"
+    assert np.all(np.isnan(sc.s1[:, :4, :]))
+    assert np.all(np.isnan(sc.s1[:, -4:, :]))
+    assert np.all(np.isfinite(sc.s1[:, 8:24, 8:24]))
+    assert rasterio.crs.CRS.from_user_input(sc.profile["crs"]).to_epsg() == 4326
+

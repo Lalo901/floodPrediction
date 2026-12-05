@@ -241,21 +241,55 @@ def load_uploaded_geotiff(
         s1 = src.read().astype(np.float32)
         profile = src.profile.copy()
         bounds_wgs84 = _bounds_to_wgs84(src.bounds, src.crs)
+        nodata_val = src.nodata
+        descriptions = tuple((d or "").lower() for d in (src.descriptions or ()))
 
     if s1.shape[0] < 2:
         raise ValueError("El GeoTIFF de Sentinel-1 debe tener al menos 2 bandas (VV y VH en dB).")
     s1 = s1[:2]
 
+    # Guard against accidentally uploading a Flood Mapper output mask instead of raw S1 VV/VH
+    desc_joined = " ".join(descriptions[:2])
+    is_output_desc = any(tok in desc_joined for tok in ("flood", "proba", "mask", "inund"))
+    b0_fin = s1[0][np.isfinite(s1[0])]
+    b1_fin = s1[1][np.isfinite(s1[1])]
+    is_output_values = False
+    if b0_fin.size > 0 and b1_fin.size > 0:
+        b0_in_unit = float(b0_fin.min()) >= -1e-4 and float(b0_fin.max()) <= 1.0001
+        b1_unique = set(np.unique(np.round(b1_fin, 3)).tolist())
+        b1_is_binary = b1_unique.issubset({0.0, 1.0, 255.0, -1.0})
+        is_output_values = b0_in_unit and b1_is_binary
+    if is_output_desc or is_output_values:
+        raise ValueError(
+            "Este archivo es una máscara de salida exportada por Flood Mapper (probabilidad + máscara binaria), "
+            "no un GeoTIFF crudo de Sentinel-1 (VV/VH en dB). "
+            "Para reabrir un análisis guardado, usá la pestaña 'Historial' → 'Cargar en el Mapa'."
+        )
+
+    # Mask numeric nodata and zero-padded rotated borders to NaN
+    if nodata_val is not None and np.isfinite(nodata_val):
+        s1[s1 == float(nodata_val)] = np.nan
+    zero_pad = (s1[0] == 0.0) & (s1[1] == 0.0)
+    if np.any(zero_pad):
+        s1[:, zero_pad] = np.nan
+
     s2 = None
     if s2_bytes is not None:
         with rasterio.MemoryFile(s2_bytes) as mem, mem.open() as src:
-            s2 = src.read()
+            s2 = src.read().astype(np.float32)
+            if src.nodata is not None and np.isfinite(src.nodata):
+                s2[s2 == float(src.nodata)] = np.nan
 
+    valid_s1 = np.isfinite(s1[0]) & np.isfinite(s1[1])
     terrain = None
     perm_water = None
     if fetch_terrain_from_gee and gee_is_configured():
         terrain = fetch_gee_terrain_for_profile(profile)
         perm_water = (terrain[3] > 0.5).astype(np.uint8)
+        terrain[:, ~valid_s1] = np.nan
+
+    date_m = re.search(r"(20\d{2}-\d{2}-\d{2})", filename)
+    s1_date = date_m.group(1) if date_m else None
 
     return SceneBundle(
         scene_id=sanitize_scene_id(filename),
@@ -268,6 +302,7 @@ def load_uploaded_geotiff(
         label=None,
         profile=profile,
         bounds_wgs84=bounds_wgs84,
+        s1_date=s1_date,
     )
 
 

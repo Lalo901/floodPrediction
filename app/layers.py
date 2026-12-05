@@ -41,15 +41,20 @@ def _extract_s2_b3_b8_b11(s2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
     return b3.astype(np.float32), b8.astype(np.float32), b11.astype(np.float32)
 
 
-def render_s1_rgba(s1: np.ndarray) -> np.ndarray:
-    """False-color SAR composite (R=VV, G=VH, B=VV-VH) with transparent NaN pixels."""
-    vv, vh = s1[0], s1[1]
+def render_s1_rgba(s1: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
+    """High-contrast radar grayscale composite (VV/VH backscatter dB) with transparent NaN pixels.
+
+    Grayscale ensures water/flood blue overlays remain unmistakable without false-color blue clutter:
+    dark = smooth water/calm surface, light/white = vegetation and urban structures.
+    """
+    vv, vh = s1[0].astype(np.float32), s1[1].astype(np.float32)
     valid = np.isfinite(vv) & np.isfinite(vh)
-    r = _stretch_channel(vv)
-    g = _stretch_channel(vh)
-    b = _stretch_channel(vv - vh)
-    a = np.where(valid, 230, 0).astype(np.uint8)
-    return np.stack([r, g, b, a], axis=-1)
+    if valid_mask is not None:
+        valid = valid & valid_mask
+    combined = np.where(valid, 0.65 * vv + 0.35 * vh, np.nan)
+    gray = _stretch_channel(combined)
+    a = np.where(valid, 225, 0).astype(np.uint8)
+    return np.stack([gray, gray, gray, a], axis=-1)
 
 
 def render_s2_rgb_rgba(s2: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:

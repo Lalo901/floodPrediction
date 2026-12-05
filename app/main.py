@@ -371,7 +371,7 @@ def _get_cached_result_overlays(
     scene: SceneBundle = res["scene"]
     vm = res["valid_mask"]
     urls: dict[str, str] = {
-        "s1": rgba_to_data_url(render_s1_rgba(scene.s1)),
+        "s1": rgba_to_data_url(render_s1_rgba(scene.s1, valid_mask=vm)),
         "flood1": rgba_to_data_url(
             render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=215)
         ),
@@ -436,9 +436,9 @@ def _build_result_map(
     folium.raster_layers.ImageOverlay(
         image=urls["s1"],
         bounds=img_bounds,
-        name="S1 SAR (Falso Color)",
+        name="S1 SAR (Radar VV/VH)",
         opacity=0.80,
-        show=True,
+        show=False,
     ).add_to(m)
 
     if "s2" in urls:
@@ -791,12 +791,16 @@ def _render_data_panel(
         up_s2 = st.file_uploader("S2 GeoTIFF (opcional)", type=["tif", "tiff"], key="cfg_up_s2")
         enrich_gee = st.checkbox("Slope/HAND desde GEE", value=gee_ok, disabled=not gee_ok, key="cfg_enrich")
         if up_s1 is not None:
-            selected_scene = load_uploaded_geotiff(
-                up_s1.getvalue(),
-                filename=up_s1.name,
-                s2_bytes=up_s2.getvalue() if up_s2 is not None else None,
-                fetch_terrain_from_gee=enrich_gee,
-            )
+            try:
+                selected_scene = load_uploaded_geotiff(
+                    up_s1.getvalue(),
+                    filename=up_s1.name,
+                    s2_bytes=up_s2.getvalue() if up_s2 is not None else None,
+                    fetch_terrain_from_gee=enrich_gee,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+                selected_scene = None
 
     st.divider()
 

@@ -109,9 +109,23 @@ def render_references_popover_content(
         _swatch_row(_grad_sym("linear-gradient(90deg,#146EE0,#78D078,#E6A030)"), "HAND (Altura sobre drenaje)", "Azul 0 m (drenaje) → Verde → Ocre ≥ 25 m"),
         _swatch_row(_box_sym("rgba(99,102,241,0.65)", "#818CF8"), "Zonas bajas (HAND < 2 m)", "Depresiones topográficas próximas al cauce"),
         _swatch_row(_grad_sym("linear-gradient(90deg,#1EC85A,#E6D228,#DC2626)"), "Pendiente (Slope °)", "Verde 0° (plano) → Amarillo → Rojo ≥ 20°"),
-        _swatch_row(_grad_sym("linear-gradient(90deg,#D94646 0 33%,#22C55E 33% 66%,#3B82F6 66% 100%)"), "S1 SAR Falso Color", "R = VV · G = VH · B = VV − VH (radar todo-clima)"),
+        _swatch_row(_grad_sym("linear-gradient(90deg,#111827,#6B7280,#F9FAFB)"), "S1 SAR (Radar VV/VH)", "Oscuro = agua / superficie lisa → Claro = vegetación / urbano (atraviesa nubes)"),
     ]
     st.markdown("".join(sections), unsafe_allow_html=True)
+
+
+def _resolve_scene_place_name(sc: Any) -> str | None:
+    """Resolve and cache a concise place name for the scene centroid via Nominatim."""
+    from core.geocoding import reverse_geocode_place
+
+    west, south, east, north = sc.bounds_wgs84
+    lat_c = (south + north) / 2.0
+    lon_c = (west + east) / 2.0
+    cache: dict[tuple[float, float], str | None] = st.session_state.setdefault("_place_name_cache", {})
+    key = (round(lat_c, 3), round(lon_c, 3))
+    if key not in cache:
+        cache[key] = reverse_geocode_place(lat_c, lon_c, timeout_s=4.5)
+    return cache[key]
 
 
 def render_geopdf_export_section(
@@ -120,19 +134,31 @@ def render_geopdf_export_section(
     res2: dict[str, Any] | None,
     key_prefix: str = "tools",
 ) -> None:
-    """Interactive layer picker + on-demand ISO 32000 Georeferenced GeoPDF generator."""
+    """Interactive layer picker + on-demand print-ready ISO 32000 Georeferenced GeoPDF generator."""
     sc = res["scene"]
     m1_name = res["model_row"]["name"]
     stem = f"{sc.scene_id}_{m1_name}"
 
+    custom_title = st.text_input(
+        "Título del mapa (opcional)",
+        value="",
+        placeholder="Automático según ubicación (ej. Zona de inundación de Zárate, Argentina)",
+        key=f"{key_prefix}_geopdf_title",
+    )
+    include_basemap = st.checkbox(
+        "Incluir imagen satelital lindera (Esri)",
+        value=True,
+        key=f"{key_prefix}_geopdf_basemap",
+    )
+
     available: dict[str, str] = {}
-    if sc.s2 is not None:
-        available["Sentinel-2 RGB Natural"] = "s2_rgb"
-    available["S1 SAR (Falso Color)"] = "s1_sar"
     if res["post"].perm_water_mask is not None and res["post"].perm_water_mask.any():
         available["Agua permanente"] = "perm_water"
     available[f"Inundación {m1_name}"] = "flood_m1"
     available["Focos críticos (Top 5)"] = "hotspots"
+    if sc.s2 is not None:
+        available["Sentinel-2 RGB Natural"] = "s2_rgb"
+    available["S1 SAR (Radar VV/VH)"] = "s1_sar"
     available["Probabilidad / Confianza"] = "proba"
     if res2 is not None:
         available[f"Inundación {res2['model_row']['name']}"] = "flood_m2"
@@ -147,17 +173,18 @@ def render_geopdf_export_section(
     if sc.label is not None:
         available["Errores (TP/FP/FN)"] = "error_map"
 
+    # Clean operational defaults: Esri satellite base + ROI outline + permanent water + flood + hotspots
     defaults = [
         lbl
         for lbl, k in available.items()
-        if k in ("s2_rgb" if sc.s2 is not None else "s1_sar", "perm_water", "flood_m1", "hotspots")
+        if k in ("perm_water", "flood_m1", "hotspots")
     ]
     if res2 is not None:
         defaults = [lbl for lbl in defaults if available[lbl] != "flood_m1"]
         defaults.append("Comparación M1 vs M2")
 
     picked_labels = st.multiselect(
-        "Capas a incluir en el GeoPDF",
+        "Capas a incluir sobre el ROI",
         options=list(available.keys()),
         default=defaults,
         key=f"{key_prefix}_geopdf_layers",
@@ -166,18 +193,29 @@ def render_geopdf_export_section(
 
     op_label = st.session_state.get("mask_opacity_label", "85%")
     op_val = {"40%": 0.40, "65%": 0.65, "85%": 0.85, "100%": 1.00}.get(op_label, 0.85)
-    cache_sig = (res.get("analysis_id"), res2.get("analysis_id") if res2 else None, tuple(active_keys), op_val)
+    cache_sig = (
+        res.get("analysis_id"),
+        res2.get("analysis_id") if res2 else None,
+        tuple(active_keys),
+        op_val,
+        custom_title.strip(),
+        include_basemap,
+    )
 
     if st.button("Generar GeoPDF para impresión", type="primary", width="stretch", key=f"{key_prefix}_gen_geopdf"):
         if not active_keys:
             st.warning("Selecciona al menos una capa.")
         else:
             with st.spinner("Generando GeoPDF georreferenciado (ISO 32000)..."):
+                place_name = None if custom_title.strip() else _resolve_scene_place_name(sc)
                 pdf_bytes = build_geopdf_map(
                     res,
                     active_layers=active_keys,
                     res2=res2,
                     mask_opacity=op_val,
+                    place_name=place_name,
+                    custom_title=custom_title.strip() or None,
+                    include_basemap=include_basemap,
                 )
             st.session_state[f"{key_prefix}_geopdf_bytes"] = pdf_bytes
             st.session_state[f"{key_prefix}_geopdf_sig"] = cache_sig
