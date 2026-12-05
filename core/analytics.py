@@ -28,10 +28,17 @@ def check_config_b_eligibility(
     s2_available: bool,
     cloud_pct: float | None = None,
     s1_s2_lag_days: int | None = None,
-    max_cloud_pct: float = 30.0,
+    max_cloud_pct: float = 35.0,
     max_lag_days: int = 3,
+    allow_cloudy_override: bool = False,
+    override_max_cloud_pct: float = 50.0,
 ) -> tuple[bool, str]:
-    """Validate whether Config B (S1+S2+terrain) can be safely used for a scene."""
+    """Validate whether Config B (S1+S2+terrain) can be safely used for a scene.
+
+    Default cap is `35%` cloud cover. If `allow_cloudy_override=True`, scenes with
+    `35% < cloud_pct <= 50%` are permitted with an explicit operational warning.
+    Above `50%` is always blocked to preserve scientific validity.
+    """
     if not s2_available:
         return False, "No hay escena Sentinel-2 disponible para esta zona/fecha. Usa Config A (SAR + Terreno)."
     if s1_s2_lag_days is not None and s1_s2_lag_days > max_lag_days:
@@ -41,9 +48,21 @@ def check_config_b_eligibility(
         )
         return False, msg
     if cloud_pct is not None and cloud_pct > max_cloud_pct:
+        if allow_cloudy_override and cloud_pct <= override_max_cloud_pct:
+            msg = (
+                f"Advertencia: Sentinel-2 presenta {cloud_pct:.1f}% de nubes "
+                f"(override activo hasta {override_max_cloud_pct:.0f}%). "
+                "Las zonas cubiertas por nubes quedan enmascaradas; contrastar con Config A (SAR)."
+            )
+            return True, msg
+        cap_txt = (
+            f"supera el límite máximo absoluto ({override_max_cloud_pct:.0f}%)"
+            if allow_cloudy_override
+            else f"(máximo estándar: {max_cloud_pct:.0f}%; puedes habilitar override hasta {override_max_cloud_pct:.0f}%)"
+        )
         msg = (
-            f"Cobertura de nubes en Sentinel-2 de {cloud_pct:.1f}% "
-            f"(máximo permitido: {max_cloud_pct:.0f}%). Usa Config A (SAR penetra nubes)."
+            f"Cobertura de nubes en Sentinel-2 de {cloud_pct:.1f}% {cap_txt}. "
+            "Usa Config A (SAR penetra nubes)."
         )
         return False, msg
     return True, "Sentinel-2 útil y dentro de los límites de nubes y desfase temporal."
@@ -154,6 +173,16 @@ def compute_scene_reliability_badge(
     uncertain_area_pct: float = 0.0,
 ) -> dict[str, str]:
     """Classify operational confidence level for decision-makers."""
+    if config_used == "B" and cloud_pct is not None and cloud_pct > 35.0:
+        return {
+            "level": "warning",
+            "title": f"Advertencia: Config B con nubosidad elevada ({cloud_pct:.1f}% S2 · override activo)",
+            "detail": (
+                "Escena procesada con override diagnóstico de nubes (35%–50%). "
+                "Los píxeles cubiertos por nubes en Sentinel-2 quedan enmascarados; "
+                "valida los sectores nubosos comparando con Config A (SAR)."
+            ),
+        }
     if config_used == "B" and (cloud_pct is None or cloud_pct <= 15.0) and (lag_days is None or lag_days <= 2):
         return {
             "level": "high",

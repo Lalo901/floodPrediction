@@ -100,6 +100,17 @@ BASEMAP_SPECS: dict[str, dict[str, Any]] = {
         "label": "Satélite (Esri)",
         "max_zoom": 18,
     },
+    "Argenmap": {
+        "tiles": (
+            "https://wms.ign.gob.ar/geoserver/gwc/service/wmts?"
+            "layer=capabaseargenmap&style=default&tilematrixset=EPSG:3857"
+            "&Service=WMTS&Request=GetTile&Version=1.0.0&Format=image/png"
+            "&TileMatrix=EPSG:3857:{z}&TileCol={x}&TileRow={y}"
+        ),
+        "attr": "Instituto Geográfico Nacional (IGN Argentina) — Argenmap",
+        "label": "Argenmap (IGN)",
+        "max_zoom": 18,
+    },
     "Calles": {
         "tiles": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
         "attr": "© OpenStreetMap contributors",
@@ -417,6 +428,7 @@ def _build_result_map(
     geo_target: dict[str, Any] | None = None,
     mask_opacity: float = 0.85,
     focused_hotspot: dict[str, Any] | None = None,
+    enable_curtain: bool = False,
 ) -> folium.Map:
     scene: SceneBundle = res["scene"]
     west, south, east, north = scene.bounds_wgs84
@@ -534,7 +546,172 @@ def _build_result_map(
         m.fit_bounds(img_bounds, padding=(24, 24))
 
     folium.LayerControl(collapsed=True).add_to(m)
+    if enable_curtain:
+        _add_vertical_curtain(m)
     return m
+
+
+def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
+    """Attach a draggable vertical wipe curtain to Leaflet that clips all active overlay layers
+    (`.leaflet-overlay-pane`) on the left and reveals the clean base map on the right."""
+    from branca.element import MacroElement
+    from jinja2 import Template
+
+    init_ratio = max(0.15, min(float(start_ratio), 0.85))
+    tpl = Template(
+        """
+        {% macro html(this, kwargs) %}
+        <style>
+        .fm-curtain-line {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 3px;
+            margin-left: -1px;
+            background: #38BDF8;
+            box-shadow: 0 0 8px rgba(0, 0, 0, 0.75);
+            z-index: 620;
+            cursor: ew-resize;
+            touch-action: none;
+            user-select: none;
+        }
+        .fm-curtain-grip {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 34px;
+            height: 34px;
+            border-radius: 50%;
+            background: rgba(15, 23, 42, 0.92);
+            border: 2px solid #38BDF8;
+            color: #F8FAFC;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 13px;
+            font-weight: 700;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+            cursor: ew-resize;
+        }
+        .fm-curtain-tag {
+            position: absolute;
+            top: 10px;
+            padding: 3px 8px;
+            border-radius: 4px;
+            background: rgba(15, 23, 42, 0.82);
+            border: 1px solid #334155;
+            color: #F8FAFC;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.02em;
+            z-index: 615;
+            pointer-events: none;
+        }
+        .fm-curtain-tag-left { left: 54px; }
+        .fm-curtain-tag-right { right: 54px; }
+        </style>
+        {% endmacro %}
+        {% macro script(this, kwargs) %}
+        (function() {
+            var map = {{ this._parent.get_name() }};
+            var container = map.getContainer();
+            var ratio = """
+        + f"{init_ratio:.3f}"
+        + """;
+            var dragging = false;
+
+            var line = document.createElement('div');
+            line.className = 'fm-curtain-line';
+            line.setAttribute('data-testid', 'fm-curtain-slider');
+            line.setAttribute('title', 'Arrastrá de derecha a izquierda para descubrir el mapa satelital base');
+
+            var grip = document.createElement('div');
+            grip.className = 'fm-curtain-grip';
+            grip.innerHTML = '&#9664;&#9654;';
+            line.appendChild(grip);
+
+            var tagL = document.createElement('div');
+            tagL.className = 'fm-curtain-tag fm-curtain-tag-left';
+            tagL.textContent = 'Capas activas';
+
+            var tagR = document.createElement('div');
+            tagR.className = 'fm-curtain-tag fm-curtain-tag-right';
+            tagR.textContent = 'Mapa base';
+
+            container.appendChild(line);
+            container.appendChild(tagL);
+            container.appendChild(tagR);
+
+            L.DomEvent.disableClickPropagation(line);
+            L.DomEvent.disableScrollPropagation(line);
+
+            function updateClip() {
+                var size = map.getSize();
+                if (!size || size.x <= 0) return;
+                var splitX = Math.max(0, Math.min(size.x, Math.round(size.x * ratio)));
+                line.style.left = splitX + 'px';
+
+                var nw = map.containerPointToLayerPoint([0, 0]);
+                var se = map.containerPointToLayerPoint([size.x, size.y]);
+                var sp = map.containerPointToLayerPoint([splitX, 0]);
+                var poly = 'polygon(' +
+                    nw.x + 'px ' + nw.y + 'px, ' +
+                    sp.x + 'px ' + nw.y + 'px, ' +
+                    sp.x + 'px ' + se.y + 'px, ' +
+                    nw.x + 'px ' + se.y + 'px)';
+                var pane = map.getPane('overlayPane');
+                if (pane) {
+                    pane.style.clipPath = poly;
+                    pane.style.webkitClipPath = poly;
+                }
+            }
+
+            function setFromClientX(clientX) {
+                var rect = container.getBoundingClientRect();
+                if (rect.width <= 0) return;
+                ratio = Math.max(0.0, Math.min(1.0, (clientX - rect.left) / rect.width));
+                updateClip();
+            }
+
+            line.addEventListener('pointerdown', function(e) {
+                dragging = true;
+                if (map.dragging) map.dragging.disable();
+                if (line.setPointerCapture) line.setPointerCapture(e.pointerId);
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            window.addEventListener('pointermove', function(e) {
+                if (!dragging) return;
+                setFromClientX(e.clientX);
+            });
+            window.addEventListener('pointerup', function() {
+                if (!dragging) return;
+                dragging = false;
+                if (map.dragging) map.dragging.enable();
+            });
+            window.addEventListener('pointercancel', function() {
+                if (!dragging) return;
+                dragging = false;
+                if (map.dragging) map.dragging.enable();
+            });
+
+            map.on('move zoom viewreset resize zoomend moveend', updateClip);
+            map.whenReady(function() {
+                updateClip();
+                setTimeout(updateClip, 150);
+            });
+        })();
+        {% endmacro %}
+        """
+    )
+
+    class _CurtainElement(MacroElement):
+        def __init__(self) -> None:
+            super().__init__()
+            self._template = tpl
+
+    m.add_child(_CurtainElement())
 
 
 def _run_analysis_pipeline(
@@ -691,7 +868,7 @@ def _render_help_popover() -> None:
 
 def _render_map_toolbar() -> tuple[str, dict[str, Any] | None]:
     """Render compact search bar (country/province/city/coords) + basemap switcher above the map."""
-    c_form, c_base = st.columns([2.4, 2.3], vertical_alignment="center")
+    c_form, c_base = st.columns([2.1, 2.8], vertical_alignment="center")
 
     with c_form, st.form("map_search_form", border=False):
         f_in, f_btn = st.columns([3.8, 1.0], vertical_alignment="center")
@@ -1049,6 +1226,15 @@ def _render_map_workspace(
             s_pick, s_run = st.columns([2.2, 1.4], vertical_alignment="bottom")
             scene_opts = {f"{s['date']} ({s['orbit']})": s for s in scenes_found}
             pick = s_pick.selectbox("Escena satelital (S1 + S2 ±3d)", list(scene_opts.keys()), key="gee_pick_sc")
+            allow_s2_override = st.checkbox(
+                "Permitir Sentinel-2 con nubes 35%–50% (con advertencia · máx. absoluto 50%)",
+                value=False,
+                key="gee_s2_cloud_override",
+                help=(
+                    "Por defecto Config B exige <= 35% de nubes en S2. Al activar esta opción se permite "
+                    "usar Sentinel-2 hasta un 50% de nubosidad mostrando advertencia operativa."
+                ),
+            )
             if s_run.button("Descargar GEE y ejecutar", type="primary", width="stretch", key="gee_run_btn"):
                 if APP_MODE != "local":
                     allowed, retry_s = gee_limiter.try_acquire()
@@ -1071,8 +1257,14 @@ def _render_map_workspace(
                         )
                         lag = compute_s1_s2_lag_days(gee_bundle.s1_date, gee_bundle.s2_date)
                         b_ok, b_msg = check_config_b_eligibility(
-                            gee_bundle.s2 is not None, gee_bundle.cloud_pct, lag
+                            gee_bundle.s2 is not None,
+                            gee_bundle.cloud_pct,
+                            lag,
+                            allow_cloudy_override=allow_s2_override,
+                            override_max_cloud_pct=50.0,
                         )
+                        if b_ok and gee_bundle.cloud_pct is not None and gee_bundle.cloud_pct > 35.0:
+                            st.warning(b_msg)
                         m1_run = _resolve_model_for_live_scene(chosen_model, models, b_ok, b_msg)
                         st.session_state["geo_target"] = None
                         st.session_state["last_result"] = _run_analysis_pipeline(
@@ -1171,8 +1363,10 @@ def _render_map_workspace(
     live_m = res["live_metrics"]
     hotspots = summary.get("hotspots", [])
 
-    # Quick controls right above the result map: Opacity + Hotspot Focus + Referencias + GeoPDF
-    ctrl_op, ctrl_hs, ctrl_ref, ctrl_pdf = st.columns([1.35, 1.85, 0.95, 0.85], vertical_alignment="center")
+    # Quick controls right above the result map: Opacity + Hotspot Focus + Cortina + Referencias + GeoPDF
+    ctrl_op, ctrl_hs, ctrl_curt, ctrl_ref, ctrl_pdf = st.columns(
+        [1.60, 2.00, 0.74, 0.92, 0.74], vertical_alignment="center"
+    )
     op_map = {"40%": 0.40, "65%": 0.65, "85%": 0.85, "100%": 1.00}
     op_pick = ctrl_op.segmented_control(
         "Opacidad máscara",
@@ -1197,6 +1391,17 @@ def _render_map_workspace(
         if hs_pick != "Escena":
             focused_hotspot = next((h for h in hotspots if h["foco"] == hs_pick), None)
 
+    curtain_on = bool(st.session_state.get("map_curtain_on", False))
+    if ctrl_curt.button(
+        "Cortina",
+        type="primary" if curtain_on else "secondary",
+        width="stretch",
+        key="map_curtain_toggle",
+        help="Activa o desactiva el deslizador vertical sobre el mapa para ocultar/revelar capas y ver la imagen satelital base.",
+    ):
+        st.session_state["map_curtain_on"] = not curtain_on
+        st.rerun()
+
     with ctrl_ref.popover("Referencias", width="stretch"):
         render_references_popover_content(res=res, res2=res2)
 
@@ -1213,7 +1418,9 @@ def _render_map_workspace(
             else "scene"
         )
     )
-    res_tag = f"{active_basemap}_{op_pick}_{focus_key}_{sc.scene_id}_{m_row['name']}_{res.get('analysis_id')}"
+    res_tag = (
+        f"{active_basemap}_{op_pick}_{focus_key}_c{int(curtain_on)}_{sc.scene_id}_{m_row['name']}_{res.get('analysis_id')}"
+    )
     fmap = _build_result_map(
         res,
         active_basemap=active_basemap,
@@ -1221,6 +1428,7 @@ def _render_map_workspace(
         geo_target=geo_target,
         mask_opacity=mask_opacity,
         focused_hotspot=focused_hotspot,
+        enable_curtain=curtain_on,
     )
     st_folium(fmap, height=515, width=None, returned_objects=[], key=f"result_map_{res_tag}")
 

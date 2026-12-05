@@ -441,3 +441,52 @@ def test_load_uploaded_geotiff_rejects_output_mask_and_masks_nodata() -> None:
     assert np.all(np.isfinite(sc.s1[:, 8:24, 8:24]))
     assert rasterio.crs.CRS.from_user_input(sc.profile["crs"]).to_epsg() == 4326
 
+
+def test_config_b_cloud_override_35_to_50_and_hard_cap() -> None:
+    from core.analytics import check_config_b_eligibility, compute_scene_reliability_badge
+
+    # Standard threshold: <= 35% allowed, > 35% blocked
+    ok_35, _ = check_config_b_eligibility(True, cloud_pct=34.9, s1_s2_lag_days=1)
+    assert ok_35
+    ok_42_std, msg_42_std = check_config_b_eligibility(True, cloud_pct=42.0, s1_s2_lag_days=1)
+    assert not ok_42_std and "35%" in msg_42_std
+
+    # With override: 35% < cloud <= 50% allowed with explicit warning
+    ok_42_ov, msg_42_ov = check_config_b_eligibility(
+        True, cloud_pct=42.0, s1_s2_lag_days=1, allow_cloudy_override=True
+    )
+    assert ok_42_ov and "advertencia" in msg_42_ov.lower()
+    ok_50_ov, _ = check_config_b_eligibility(
+        True, cloud_pct=50.0, s1_s2_lag_days=1, allow_cloudy_override=True
+    )
+    assert ok_50_ov
+
+    # Hard cap: > 50% ALWAYS blocked even with override=True
+    ok_51_ov, msg_51_ov = check_config_b_eligibility(
+        True, cloud_pct=50.1, s1_s2_lag_days=1, allow_cloudy_override=True
+    )
+    assert not ok_51_ov and "50%" in msg_51_ov
+
+    # Reliability badge warns explicitly on cloudy Config B
+    badge = compute_scene_reliability_badge("B", cloud_pct=42.0, lag_days=1)
+    assert badge["level"] == "warning" and "42.0%" in badge["title"]
+
+
+def test_argenmap_basemap_and_curtain_control() -> None:
+    import folium
+
+    import app.main as app_main
+
+    assert "Argenmap" in app_main.BASEMAP_SPECS
+    assert "wms.ign.gob.ar" in app_main.BASEMAP_SPECS["Argenmap"]["tiles"]
+
+    m = folium.Map(location=[-34.16, -58.98], zoom_start=12, tiles=None)
+    app_main._add_basemap_layers(m, active_basemap="Argenmap")
+    app_main._add_vertical_curtain(m, start_ratio=0.55)
+    html = m.get_root().render()
+    assert "capabaseargenmap" in html
+    assert "fm-curtain-slider" in html
+    assert "overlayPane" in html
+    assert "clipPath" in html
+
+

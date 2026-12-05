@@ -99,6 +99,40 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         page.wait_for_timeout(200)
         print("3b) PASS: Referencias popover rendered with cartographic symbols and color ramps.")
 
+        # Verify Argenmap (IGN Argentina) basemap selector exists
+        page.get_by_text("Argenmap", exact=True).first.wait_for(state="visible", timeout=5_000)
+
+        # Activate vertical Cortina wipe slider -> verify slider inside Folium iframe -> drag it!
+        page.get_by_role("button", name="Cortina", exact=True).click()
+        _wait_idle(page)
+        curtain_found = False
+        for frame in page.frames:
+            slider = frame.locator('[data-testid="fm-curtain-slider"]')
+            if slider.count() > 0:
+                slider.first.wait_for(state="visible", timeout=10_000)
+                box = slider.first.bounding_box()
+                assert box is not None
+                # Drag divider slightly right so it bisects Bolivia_103757's eastern flooded swath
+                cx = box["x"] + box["width"] / 2.0
+                cy = box["y"] + box["height"] / 2.0
+                page.mouse.move(cx, cy)
+                page.mouse.down()
+                page.mouse.move(cx + 115, cy, steps=6)
+                page.mouse.up()
+                page.wait_for_timeout(300)
+                clip_val = frame.evaluate(
+                    "() => { const p = document.querySelector('.leaflet-overlay-pane'); return p ? p.style.clipPath : ''; }"
+                )
+                assert "polygon(" in clip_val, f"Expected overlayPane clipPath polygon, got: {clip_val!r}"
+                curtain_found = True
+                break
+        assert curtain_found, "Vertical curtain slider [data-testid='fm-curtain-slider'] not found in map iframe!"
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_curtain_active.png"))
+        page.get_by_role("button", name="Cortina", exact=True).click()
+        _wait_idle(page)
+        print("3c) PASS: Argenmap IGN basemap & interactive vertical Cortina slider verified.")
+
         # Open GeoPDF popover -> generate ISO 32000 GeoPDF -> verify download button appears
         page.get_by_role("button", name="GeoPDF", exact=True).click()
         pdf_body = page.locator('[data-testid="stPopoverBody"]').first
@@ -108,7 +142,7 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         page.get_by_role("button", name="Descargar GeoPDF (.pdf)").first.wait_for(state="visible", timeout=15_000)
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
-        print("3c) PASS: GeoPDF generated on demand and Descargar GeoPDF (.pdf) ready.")
+        print("3d) PASS: GeoPDF generated on demand and Descargar GeoPDF (.pdf) ready.")
 
         page.get_by_role("button", name="Asistente IA", exact=True).click()
         _wait_idle(page)
