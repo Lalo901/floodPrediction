@@ -230,7 +230,7 @@ class FloodModel:
 
     def predict(
         self,
-        s1: np.ndarray,
+        s1: np.ndarray | None = None,
         terrain: np.ndarray | None = None,
         s2: np.ndarray | None = None,
         threshold: float | None = None,

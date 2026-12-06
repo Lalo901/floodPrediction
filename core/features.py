@@ -17,7 +17,7 @@ from typing import Literal
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter
 
-ConfigName = Literal["S1_only", "A", "B"]
+ConfigName = Literal["S1_only", "A", "B", "S2_only"]
 
 S2_ALL_13_BANDS = (
     "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B9", "B10", "B11", "B12"
@@ -59,6 +59,7 @@ FEATURE_NAMES_BY_CONFIG: dict[ConfigName, tuple[str, ...]] = {
     "S1_only": S1_FEATURE_NAMES,
     "A": S1_FEATURE_NAMES + TERRAIN_FEATURE_NAMES,
     "B": S1_FEATURE_NAMES + TERRAIN_FEATURE_NAMES + S2_FEATURE_NAMES,
+    "S2_only": TERRAIN_FEATURE_NAMES + S2_FEATURE_NAMES,
 }
 
 # Sentinel-1 dB safe bounds & neutral fill values used only to stop NaN bleed during spatial filters
@@ -106,7 +107,7 @@ def _extract_s2_six_bands(s2: np.ndarray) -> np.ndarray:
 
 def build_feature_stack(
     config: ConfigName,
-    s1: np.ndarray,
+    s1: np.ndarray | None = None,
     terrain: np.ndarray | None = None,
     s2: np.ndarray | None = None,
     speckle_median_size: int = 3,
@@ -116,10 +117,10 @@ def build_feature_stack(
 
     Parameters
     ----------
-    config : {'S1_only', 'A', 'B'}
+    config : {'S1_only', 'A', 'B', 'S2_only'}
         Target feature configuration.
-    s1 : np.ndarray
-        Sentinel-1 array `(2, H, W)` in dB (`VV`, `VH`).
+    s1 : np.ndarray | None
+        Sentinel-1 array `(2, H, W)` in dB (`VV`, `VH`). Required unless `config == 'S2_only'`.
     terrain : np.ndarray | None
         Terrain array `(>=3, H, W)` with bands `slope`, `hand`, `dem_rel` (+ optional `merit_wat`).
     s2 : np.ndarray | None
@@ -138,57 +139,68 @@ def build_feature_stack(
     valid_mask : np.ndarray
         Boolean mask `(H, W)` True where input sensors had valid finite data.
     """
-    if s1.ndim != 3 or s1.shape[0] < 2:
-        raise ValueError(f"Expected s1 shape (2, H, W), got {s1.shape}")
+    channels: list[np.ndarray] = []
 
-    vv_raw = s1[0].astype(np.float32, copy=False)
-    vh_raw = s1[1].astype(np.float32, copy=False)
-    valid_mask = np.isfinite(vv_raw) & np.isfinite(vh_raw)
+    if config != "S2_only":
+        if s1 is None or s1.ndim != 3 or s1.shape[0] < 2:
+            raise ValueError(f"Expected s1 shape (2, H, W), got {None if s1 is None else s1.shape}")
 
-    vv_clean = np.clip(_fill_nonfinite(vv_raw, S1_DEFAULT_FILL[0]), S1_CLIP_MIN, S1_CLIP_MAX)
-    vh_clean = np.clip(_fill_nonfinite(vh_raw, S1_DEFAULT_FILL[1]), S1_CLIP_MIN, S1_CLIP_MAX)
+        vv_raw = s1[0].astype(np.float32, copy=False)
+        vh_raw = s1[1].astype(np.float32, copy=False)
+        spatial_shape = vv_raw.shape
+        valid_mask = np.isfinite(vv_raw) & np.isfinite(vh_raw)
 
-    if speckle_median_size and speckle_median_size > 1:
-        vv = median_filter(vv_clean, size=speckle_median_size, mode="reflect")
-        vh = median_filter(vh_clean, size=speckle_median_size, mode="reflect")
+        vv_clean = np.clip(_fill_nonfinite(vv_raw, S1_DEFAULT_FILL[0]), S1_CLIP_MIN, S1_CLIP_MAX)
+        vh_clean = np.clip(_fill_nonfinite(vh_raw, S1_DEFAULT_FILL[1]), S1_CLIP_MIN, S1_CLIP_MAX)
+
+        if speckle_median_size and speckle_median_size > 1:
+            vv = median_filter(vv_clean, size=speckle_median_size, mode="reflect")
+            vh = median_filter(vh_clean, size=speckle_median_size, mode="reflect")
+        else:
+            vv, vh = vv_clean, vh_clean
+
+        vv_minus_vh = (vv - vh).astype(np.float32)
+        denom = np.where(np.abs(vh) < 1e-3, -1e-3, vh)
+        vv_vh_ratio = np.clip(vv / denom, -5.0, 5.0).astype(np.float32)
+
+        vv_mean, vv_std = _local_mean_std(vv, window=context_window)
+        vh_mean, vh_std = _local_mean_std(vh, window=context_window)
+
+        channels.extend(
+            [
+                vv,
+                vh,
+                vv_minus_vh,
+                vv_vh_ratio,
+                vv_mean,
+                vv_std,
+                vh_mean,
+                vh_std,
+            ]
+        )
     else:
-        vv, vh = vv_clean, vh_clean
+        if s2 is None:
+            raise ValueError("Config 'S2_only' requires Sentinel-2 array `s2`.")
+        spatial_shape = s2.shape[1:]
+        valid_mask = np.ones(spatial_shape, dtype=bool)
 
-    vv_minus_vh = (vv - vh).astype(np.float32)
-    denom = np.where(np.abs(vh) < 1e-3, -1e-3, vh)
-    vv_vh_ratio = np.clip(vv / denom, -5.0, 5.0).astype(np.float32)
-
-    vv_mean, vv_std = _local_mean_std(vv, window=context_window)
-    vh_mean, vh_std = _local_mean_std(vh, window=context_window)
-
-    channels: list[np.ndarray] = [
-        vv,
-        vh,
-        vv_minus_vh,
-        vv_vh_ratio,
-        vv_mean,
-        vv_std,
-        vh_mean,
-        vh_std,
-    ]
-
-    if config in ("A", "B"):
+    if config in ("A", "B", "S2_only"):
         if terrain is None or terrain.ndim != 3 or terrain.shape[0] < 3:
             raise ValueError(f"Config '{config}' requires terrain shape (>=3, H, W).")
-        if terrain.shape[1:] != vv.shape:
-            raise ValueError(f"Terrain spatial shape {terrain.shape[1:]} != S1 {vv.shape}")
+        if terrain.shape[1:] != spatial_shape:
+            raise ValueError(f"Terrain spatial shape {terrain.shape[1:]} != sensor {spatial_shape}")
 
         slope = np.clip(_fill_nonfinite(terrain[0], 0.0), 0.0, 90.0)
         hand = np.clip(_fill_nonfinite(terrain[1], 0.0), 0.0, 200.0)
         dem_rel = np.clip(_fill_nonfinite(terrain[2], 0.0), -100.0, 100.0)
         channels.extend([slope, hand, dem_rel])
 
-    if config == "B":
+    if config in ("B", "S2_only"):
         if s2 is None:
-            raise ValueError("Config 'B' requires Sentinel-2 array `s2`.")
+            raise ValueError(f"Config '{config}' requires Sentinel-2 array `s2`.")
         s2_6 = _extract_s2_six_bands(s2)
-        if s2_6.shape[1:] != vv.shape:
-            raise ValueError(f"S2 spatial shape {s2_6.shape[1:]} != S1 {vv.shape}")
+        if s2_6.shape[1:] != spatial_shape:
+            raise ValueError(f"S2 spatial shape {s2_6.shape[1:]} != sensor {spatial_shape}")
 
         s2_valid = np.all(np.isfinite(s2_6), axis=0) & (np.sum(s2_6, axis=0) > 1e-4)
         valid_mask = valid_mask & s2_valid

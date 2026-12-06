@@ -244,6 +244,7 @@ _CONFIG_SENSOR_LABELS = {
     "A": "SAR + Terreno",
     "B": "SAR + Óptico + Terreno",
     "S1_only": "Solo SAR S1",
+    "S2_only": "Óptico S2 + Terreno",
 }
 
 
@@ -252,10 +253,15 @@ def format_model_display_name(model_row: dict[str, Any]) -> str:
     name = str(model_row.get("name") or "").strip()
     cfg = str(model_row.get("config") or "").strip()
     low = name.lower()
-    if low == "s2_mndwi_terrain" or cfg == "S2_only":
-        return "Sentinel-2 Óptico (MNDWI + Terreno)"
+    if low == "s2_mndwi_terrain":
+        return "Sentinel-2 Óptico (MNDWI + Terreno · Físico)"
     if low == "lightgbm_s1_only" or cfg == "S1_only":
         return "LightGBM (Solo SAR S1)"
+    if cfg == "S2_only":
+        for prefix, pretty in _MODEL_FAMILY_LABELS.items():
+            if low.startswith(f"{prefix}_") or low == prefix:
+                return f"{pretty} S2 (Óptico + Terreno)"
+        return f"{name} (Óptico S2 + Terreno)"
     for prefix, pretty in _MODEL_FAMILY_LABELS.items():
         if low.startswith(f"{prefix}_") or low == prefix:
             sensor = _CONFIG_SENSOR_LABELS.get(cfg, cfg or "SAR")

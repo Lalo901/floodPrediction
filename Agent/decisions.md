@@ -139,6 +139,27 @@ Entrenado en Google Colab (GPU T4, 40 épocas, re-export autocontenido `dynamo=F
 
 ---
 
+## 2026-12-06 — Modelos Ópticos Independientes (`Config S2_only`), GeoPDF Imprimible, Cortina Vertical y Argenmap (IGN)
+
+### Motivación
+En eventos reales de Argentina (p. ej. Zárate–Campana mayo 2025), Sentinel-1 tuvo baches orbitales de 12 días (`15/05` → `27/05`), mientras Sentinel-2 pasó totalmente despejado el `22/05` (`0.0%` nubes). Para aprovechar esas pasadas ópticas sin inventar bandas SAR ni sobreestimar agua en sombras urbanas, se incorporó búsqueda independiente `S2` en GEE (`<= 50%` nubes tile, con override opcional `35%–50%` y bloqueo duro `> 50%`) y se entrenaron 2 modelos supervisados dedicados en **`Config S2_only`** (13 features: `Slope`, `HAND`, `DEM_rel` + 6 bandas S2 L1C + `NDWI`, `MNDWI`, `NDVI`, `AWEI`), sobre los mismos 446 chips `HandLabeled` de `Sen1Floods11` (ignorando `-1`).
+
+### Tabla Comparativa — Config `S2_only` (Solo Sentinel-2 + Terreno)
+
+| Modelo | Tipo | Features | Val IoU | Test IoU | Test F1 | Test Prec | Test Rec | Bolivia IoU (OOD) | Tamaño |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `s2_mndwi_terrain` | Físico-estadístico (baseline) | 4 | — | — | — | — | — | `0.7050` | `0.00 MB` |
+| `lightgbm_S2_only` | LightGBM (Optuna 20 trials) | 13 | 0.8769 | **0.8869** | 0.9401 | 0.9493 | 0.9310 | **0.8360** | **0.36 MB** |
+| `rf_S2_only` | Random Forest (Optuna 12 trials) | 13 | **0.8809** | **0.8923** | **0.9431** | **0.9542** | **0.9323** | **0.8351** | **5.42 MB** |
+
+### Hallazgos y mejoras GIS integradas
+- **Salto de precisión óptica (+13 pts en Bolivia):** `rf_S2_only` (`0.8923` Test IoU, `5.42 MB`) y `lightgbm_S2_only` (`0.8360` Bolivia OOD IoU, récord global en Bolivia con apenas `0.36 MB`) prácticamente igualan a `Config B` multimodal sin requerir Sentinel-1, manteniendo aislamiento estricto de modelos por sensor en la interfaz.
+- **GeoPDF ISO 32000 imprimible (`core/exports_gis.py`):** lámina clara de impresión con imagen satelital lindera (`Esri World Imagery` re-muestreada exactamente de Web Mercator a WGS84), contorno punteado del ROI, título dinámico por geocodificación inversa (`core/geocoding.py`), barra de escala gráfica, `CRS: EPSG:4326` al pie y panel `REFERENCIAS`.
+- **Visor GIS operativo (`app/main.py`):** cortina vertical arrastrable (`Cortina`) que recorta `.leaflet-overlay-pane` sobre el mapa base, mapa base oficial **`Argenmap (IGN)`**, `S1 SAR` en escala de grises radar, recorte estricto de terreno/S2 al AOI y validación anti-subida de máscaras de salida en `load_uploaded_geotiff`.
+
+---
+
 <!-- Próximas entradas esperadas:
 ## YYYY-MM-DD — Fase 4 Bloque 2: Bootstrap HF Hub, Docker y Deploy en Hugging Face Space
 -->
+

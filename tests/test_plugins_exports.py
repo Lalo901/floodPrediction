@@ -533,9 +533,20 @@ def test_s2_mndwi_terrain_detector_and_s2_only_geopdf(tmp_path) -> None:
     reg_row = ensure_optical_model_registered(tmp_path / "opt.db")
     assert reg_row["name"] == "s2_mndwi_terrain"
     assert reg_row["config"] == "S2_only"
-    assert format_model_display_name(reg_row) == "Sentinel-2 Óptico (MNDWI + Terreno)"
+    assert format_model_display_name(reg_row) == "Sentinel-2 Óptico (MNDWI + Terreno · Físico)"
+    assert format_model_display_name({"name": "rf_S2_only", "config": "S2_only"}) == "Random Forest S2 (Óptico + Terreno)"
+    assert format_model_display_name({"name": "lightgbm_S2_only", "config": "S2_only"}) == "LightGBM S2 (Óptico + Terreno)"
     assert compute_scene_reliability_badge("S2_only", cloud_pct=0.5)["level"] == "high"
     assert compute_scene_reliability_badge("S2_only", cloud_pct=42.0)["level"] == "warning"
+
+    # Verify build_feature_stack("S2_only") works with s1=None (13 features: 3 terrain + 10 S2)
+    from core.features import build_feature_stack
+
+    s2_stack, s2_names, s2_vm = build_feature_stack("S2_only", None, terrain=terrain, s2=s2)
+    assert s2_stack.shape == (13, h, w)
+    assert len(s2_names) == 13 and "mndwi" in s2_names and "hand" in s2_names
+    assert np.all(np.isfinite(s2_stack))
+    assert np.all(~s2_vm[0:6, 0:6])
 
     # GeoPDF works cleanly with s1=None (optical-only scene)
     res_s2 = {

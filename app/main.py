@@ -740,7 +740,7 @@ def _run_analysis_pipeline(
     existing_gpkg: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
-    if model_row["name"] == OPTICAL_MODEL_NAME or model_row.get("config") == "S2_only":
+    if model_row["name"] == OPTICAL_MODEL_NAME:
         if scene.s2 is None:
             raise ValueError("El detector óptico `s2_mndwi_terrain` requiere bandas Sentinel-2.")
         proba, raw_mask, valid_mask = predict_s2_mndwi_terrain(
@@ -1271,11 +1271,28 @@ def _render_map_workspace(
                 scene_opts[lbl] = s
             pick = s_pick.selectbox("Escena satelital disponible (S1 SAR y S2 Óptico)", list(scene_opts.keys()), key="gee_pick_sc")
             picked_meta = scene_opts[pick]
+            chosen_s2_model: dict[str, Any] | None = None
             if picked_meta.get("sensor") == "S2":
-                st.caption(
-                    "Escena óptica independiente (sin pasada Sentinel-1 ese día): se aplicará el detector "
-                    "**`s2_mndwi_terrain`** (MNDWI/NDWI + HAND/Slope), deshabilitando los modelos SAR."
+                s2_models = [
+                    m for m in models if m["config"] == "S2_only" and m["name"] != OPTICAL_MODEL_NAME
+                ]
+                s2_models.sort(key=lambda m: float(m.get("test_iou") or 0.0), reverse=True)
+                s2_models.append(ensure_optical_model_registered(DEFAULT_DB_PATH))
+                s2_opt_map = {
+                    (
+                        f"{m['name']} (Físico · Bolivia 0.705)"
+                        if m["name"] == OPTICAL_MODEL_NAME
+                        else f"{m['name']} (S2+Terreno · Test {m['test_iou']:.3f})"
+                    ): m
+                    for m in s2_models
+                }
+                s2_lbl = st.selectbox(
+                    "Modelo óptico habilitado (solo Sentinel-2 + Terreno — modelos SAR deshabilitados)",
+                    list(s2_opt_map.keys()),
+                    index=0,
+                    key="gee_s2_model_pick",
                 )
+                chosen_s2_model = s2_opt_map[s2_lbl]
             allow_s2_override = st.checkbox(
                 "Permitir Sentinel-2 con nubes 35%–50% (con advertencia · máx. absoluto 50%)",
                 value=False,
@@ -1317,7 +1334,7 @@ def _render_map_workspace(
                                 return
                             if gee_bundle.cloud_pct is not None and gee_bundle.cloud_pct > 35.0:
                                 st.warning(s2_msg)
-                            opt_model_row = ensure_optical_model_registered(DEFAULT_DB_PATH)
+                            opt_model_row = chosen_s2_model or ensure_optical_model_registered(DEFAULT_DB_PATH)
                             st.session_state["geo_target"] = None
                             st.session_state["last_result"] = _run_analysis_pipeline(
                                 gee_bundle, opt_model_row, median_size, min_area_ha, remove_perm

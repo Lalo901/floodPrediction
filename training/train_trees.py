@@ -67,14 +67,16 @@ def load_split_stems(split: str) -> list[str]:
 def load_chip_arrays(
     stem: str,
     config: ConfigName,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
-    with rasterio.open(HAND_DIR / "S1Hand" / f"{stem}_S1Hand.tif") as src:
-        s1 = src.read()
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    s1 = None
+    if config != "S2_only":
+        with rasterio.open(HAND_DIR / "S1Hand" / f"{stem}_S1Hand.tif") as src:
+            s1 = src.read()
     with rasterio.open(HAND_DIR / "LabelHand" / f"{stem}_LabelHand.tif") as src:
         label = src.read(1)
 
     terrain = None
-    if config in ("A", "B"):
+    if config in ("A", "B", "S2_only"):
         t_path = TERRAIN_DIR / f"{stem}_TerrainHand.tif"
         if not t_path.exists():
             raise FileNotFoundError(
@@ -84,7 +86,7 @@ def load_chip_arrays(
             terrain = src.read()
 
     s2 = None
-    if config == "B":
+    if config in ("B", "S2_only"):
         with rasterio.open(HAND_DIR / "S2Hand" / f"{stem}_S2Hand.tif") as src:
             s2 = src.read()
 
@@ -387,7 +389,7 @@ def train_and_evaluate(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train tabular flood detection models")
     parser.add_argument("--family", choices=["lightgbm", "rf", "xgboost"], default="lightgbm")
-    parser.add_argument("--config", choices=["S1_only", "A", "B"], default="A")
+    parser.add_argument("--config", choices=["S1_only", "A", "B", "S2_only"], default="A")
     parser.add_argument("--trials", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
