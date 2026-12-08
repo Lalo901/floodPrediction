@@ -112,6 +112,123 @@ def build_safety_buffer_geojson(
     return out_wgs84.to_json().encode("utf-8"), area_ha
 
 
+def build_lowland_buffer_geojson(
+    flood_gdf: gpd.GeoDataFrame,
+    buffer_m: float = 100.0,
+    *,
+    terrain: Any = None,
+    profile: dict[str, Any] | None = None,
+    valid_mask: Any = None,
+    flood_mask: Any = None,
+    perm_water_mask: Any = None,
+    max_hand_m: float = 2.0,
+    max_slope_deg: float = 5.0,
+) -> tuple[bytes, float, bool]:
+    """Compute an adjacent low-elevation terrain fringe (`UTM buffer` intersected with `HAND <= max_hand_m`
+    and `Slope <= max_slope_deg`), strictly excluding already-flooded and permanent water pixels.
+
+    Returns `(geojson_bytes, area_ha, is_topographic)`. Falls back to an exterior geometric UTM ring
+    when terrain data is unavailable (`is_topographic=False`).
+    """
+    import numpy as np
+    from rasterio.features import rasterize, shapes
+    from shapely.geometry import shape as shapely_shape
+
+    if buffer_m <= 0 or buffer_m > 5000:
+        raise ValueError("El radio de buffer debe estar entre 1 m y 5000 m.")
+
+    has_terrain = (
+        terrain is not None
+        and profile is not None
+        and getattr(terrain, "ndim", 0) == 3
+        and terrain.shape[0] >= 2
+    )
+    empty_bytes = json.dumps({"type": "FeatureCollection", "features": []}).encode("utf-8")
+    if flood_gdf is None or len(flood_gdf) == 0:
+        return empty_bytes, 0.0, bool(has_terrain)
+
+    gdf = flood_gdf if flood_gdf.crs is not None else flood_gdf.set_crs("EPSG:4326")
+    utm_crs = gdf.estimate_utm_crs()
+    gdf_utm = gdf.to_crs(utm_crs)
+    flood_union = gdf_utm.geometry.union_all()
+    buffered_union = gdf_utm.geometry.buffer(float(buffer_m)).union_all()
+    ring_utm = buffered_union.difference(flood_union)
+    if ring_utm is None or ring_utm.is_empty:
+        return empty_bytes, 0.0, bool(has_terrain)
+
+    if has_terrain:
+        dst_crs = profile["crs"]
+        dst_transform = profile["transform"]
+        h, w = int(terrain.shape[1]), int(terrain.shape[2])
+        ring_native = gpd.GeoDataFrame(geometry=[ring_utm], crs=utm_crs).to_crs(dst_crs).geometry.iloc[0]
+        ring_mask = rasterize(
+            [(ring_native, 1)],
+            out_shape=(h, w),
+            transform=dst_transform,
+            fill=0,
+            dtype="uint8",
+        ).astype(bool)
+
+        slope = terrain[0].astype(np.float32)
+        hand = terrain[1].astype(np.float32)
+        low_ok = (
+            ring_mask
+            & np.isfinite(hand)
+            & (hand <= float(max_hand_m))
+            & np.isfinite(slope)
+            & (slope <= float(max_slope_deg))
+        )
+        if valid_mask is not None and valid_mask.shape == (h, w):
+            low_ok = low_ok & valid_mask.astype(bool)
+        if flood_mask is not None and flood_mask.shape == (h, w):
+            low_ok = low_ok & (flood_mask == 0)
+        if perm_water_mask is not None and perm_water_mask.shape == (h, w):
+            low_ok = low_ok & (perm_water_mask == 0)
+
+        if not np.any(low_ok):
+            return empty_bytes, 0.0, True
+
+        geoms = [
+            shapely_shape(g)
+            for g, v in shapes(low_ok.astype(np.uint8), mask=low_ok, transform=dst_transform)
+            if v == 1
+        ]
+        if not geoms:
+            return empty_bytes, 0.0, True
+
+        low_gdf = gpd.GeoDataFrame(geometry=geoms, crs=dst_crs)
+        if low_gdf.crs is not None and low_gdf.crs.to_epsg() != 4326:
+            low_gdf = low_gdf.to_crs("EPSG:4326")
+        low_utm = low_gdf.to_crs(utm_crs)
+        areas_ha = low_utm.geometry.area / 10_000.0
+        low_utm = low_utm[areas_ha >= 0.05]
+        if len(low_utm) == 0:
+            return empty_bytes, 0.0, True
+
+        dissolved = low_utm.dissolve()
+        area_ha = round(float(dissolved.geometry.area.sum()) / 10_000.0, 2)
+        dissolved["buffer_m"] = float(buffer_m)
+        dissolved["max_hand_m"] = float(max_hand_m)
+        dissolved["max_slope_deg"] = float(max_slope_deg)
+        dissolved["area_ha"] = area_ha
+        dissolved["mode"] = "topographic_hand"
+        dissolved["label"] = f"Franja cota baja (+{int(buffer_m)} m · HAND ≤ {max_hand_m:g} m)"
+        dissolved["nota"] = "Terreno seco adyacente de cota baja (no es simulación hidráulica de crecida)"
+        out_wgs84 = dissolved.to_crs("EPSG:4326")
+        return out_wgs84.to_json().encode("utf-8"), area_ha, True
+
+    # Geometric exterior ring fallback when scene has no terrain arrays
+    ring_gdf = gpd.GeoDataFrame(geometry=[ring_utm], crs=utm_crs)
+    area_ha = round(float(ring_gdf.geometry.area.sum()) / 10_000.0, 2)
+    ring_gdf["buffer_m"] = float(buffer_m)
+    ring_gdf["area_ha"] = area_ha
+    ring_gdf["mode"] = "geometric_utm"
+    ring_gdf["label"] = f"Perímetro geométrico UTM (+{int(buffer_m)} m · sin filtro HAND)"
+    ring_gdf["nota"] = "Perímetro geométrico exterior sin filtro topográfico (terreno no disponible)"
+    out_wgs84 = ring_gdf.to_crs("EPSG:4326")
+    return out_wgs84.to_json().encode("utf-8"), area_ha, False
+
+
 def build_executive_report_md(
     res: dict[str, Any],
     *,
@@ -301,15 +418,17 @@ def _fetch_esri_basemap_wgs84(
         lat_rad = np.radians(np.clip(lat, -85.0511, 85.0511))
         return (1.0 - np.arcsinh(np.tan(lat_rad)) / math.pi) / 2.0 * (2**zoom)
 
-    # Choose highest zoom that keeps tile count <= 36 (fast & crisp)
+    # Choose highest zoom that keeps tile count reasonable (higher cap for 300 DPI print maps)
+    max_tiles = 64 if width_px > 1000 else 36
+    max_z = 16 if width_px > 1000 else 15
     chosen_z = 11
-    for z in range(15, 7, -1):
+    for z in range(max_z, 7, -1):
         x0 = math.floor(float(_lon_to_tx(west, z)))
         x1 = math.floor(float(_lon_to_tx(east, z)))
         y0 = math.floor(float(_lat_to_ty(north, z)))
         y1 = math.floor(float(_lat_to_ty(south, z)))
         n_tiles = (x1 - x0 + 1) * (y1 - y0 + 1)
-        if n_tiles <= 36:
+        if n_tiles <= max_tiles:
             chosen_z = z
             if (x1 - x0 + 1) * 256 >= width_px * 0.85 or z <= 12:
                 break
@@ -319,7 +438,7 @@ def _fetch_esri_basemap_wgs84(
     x_max = min(n_max, math.floor(float(_lon_to_tx(east, chosen_z))))
     y_min = max(0, math.floor(float(_lat_to_ty(north, chosen_z))))
     y_max = min(n_max, math.floor(float(_lat_to_ty(south, chosen_z))))
-    if (x_max - x_min + 1) * (y_max - y_min + 1) > 49:
+    if (x_max - x_min + 1) * (y_max - y_min + 1) > max(49, max_tiles + 16):
         return None
 
     tile_coords = [(x, y) for y in range(y_min, y_max + 1) for x in range(x_min, x_max + 1)]
@@ -355,11 +474,11 @@ def _fetch_esri_basemap_wgs84(
     if ok_count < max(1, len(tile_coords) // 2):
         return None
 
-    # Exact Web Mercator -> WGS84 bilinear resampling (sub-pixel alignment at any latitude)
-    lons = np.linspace(west, east, width_px, dtype=np.float64)
-    lats = np.linspace(north, south, height_px, dtype=np.float64)
-    col_f = (_lon_to_tx(lons, chosen_z) - x_min) * 256.0
-    row_f = (_lat_to_ty(lats, chosen_z) - y_min) * 256.0
+    # Exact Web Mercator -> WGS84 bilinear resampling using pixel centers `(i + 0.5) / N`
+    lons = west + (np.arange(width_px, dtype=np.float64) + 0.5) * (east - west) / width_px
+    lats = north - (np.arange(height_px, dtype=np.float64) + 0.5) * (north - south) / height_px
+    col_f = (_lon_to_tx(lons, chosen_z) - x_min) * 256.0 - 0.5
+    row_f = (_lat_to_ty(lats, chosen_z) - y_min) * 256.0 - 0.5
     col_f = np.clip(col_f, 0.0, tiles_w - 1.001)
     row_f = np.clip(row_f, 0.0, tiles_h - 1.001)
     rr, cc = np.meshgrid(row_f, col_f, indexing="ij")
@@ -451,17 +570,156 @@ def _extract_roi_outline_wgs84(sc: Any, valid_mask: Any) -> list[list[tuple[floa
 
 
 def _compute_scale_bar(west: float, east: float, lat_center: float, map_width_px: int) -> tuple[float, str]:
-    """Return `(bar_fraction_of_map_width, label)` for a clean cartographic scale bar."""
+    """Return exact `(bar_fraction_of_map_width, label)` for a cartographic scale bar without silent clamping."""
     import math
 
     total_m = max(10.0, (east - west) * 111_320.0 * max(0.15, math.cos(math.radians(lat_center))))
-    target_m = total_m * 0.19
-    candidates = [100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 50000]
-    chosen = min(candidates, key=lambda c: abs(c - target_m))
-    frac = max(0.08, min(0.22, chosen / total_m))
+    target_m = total_m * 0.18
+    candidates = [50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000]
+    in_range = [c for c in candidates if 0.08 * total_m <= c <= 0.24 * total_m]
+    if in_range:
+        chosen = min(in_range, key=lambda c: abs(c - target_m))
+        frac = chosen / total_m
+    else:
+        chosen = min(candidates, key=lambda c: abs(c - target_m))
+        frac = max(0.06, min(0.28, chosen / total_m))
     label = f"{chosen / 1000:g} km" if chosen >= 1000 else f"{chosen} m"
     _ = map_width_px
-    return frac, label
+    return float(frac), label
+
+
+def _nice_graticule_ticks(vmin: float, vmax: float, target_n: int = 4) -> tuple[list[float], float]:
+    """Compute clean rounded Lat/Lon graticule ticks strictly inside `(vmin, vmax)`."""
+    import math
+
+    span = max(vmax - vmin, 1e-6)
+    raw_step = span / max(target_n + 0.5, 2.0)
+    nice_steps = [
+        0.002, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0,
+    ]
+    step = min(nice_steps, key=lambda s: abs(s - raw_step))
+    margin = span * 0.065
+    start_idx = math.ceil((vmin + margin) / step)
+    end_idx = math.floor((vmax - margin) / step)
+    ticks = [round(i * step, 6) for i in range(start_idx, end_idx + 1)]
+    if len(ticks) < 2:
+        ticks = [round(vmin + span * f, 4) for f in (0.2, 0.5, 0.8)]
+        step = span * 0.3
+    elif len(ticks) > 6:
+        stride = math.ceil(len(ticks) / 5)
+        ticks = ticks[::stride]
+        step = step * stride
+    return ticks, step
+
+
+def _format_coord_label(val: float, *, is_lat: bool, step: float) -> str:
+    hemi = ("N" if val >= 0 else "S") if is_lat else ("E" if val >= 0 else "W")
+    decimals = 3 if step < 0.01 else (2 if step < 0.1 else 1)
+    return f"{abs(val):.{decimals}f}°{hemi}"
+
+
+def _render_north_arrow_badge(size_px: int, dpi: int) -> Any:
+    """Render a crisp translucent cartographic North rose badge (PIL RGBA) placed INSIDE the map frame."""
+    import io
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import patches
+    from PIL import Image
+
+    fig = plt.figure(figsize=(size_px / dpi, size_px / dpi), dpi=dpi, facecolor="none")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    # Translucent circular backing with slate rim for instant readability over satellite or light maps
+    ax.add_patch(
+        patches.Circle((0.50, 0.50), 0.45, facecolor=(1.0, 1.0, 1.0, 0.86), edgecolor="#1E293B", lw=1.2)
+    )
+    ax.add_patch(
+        patches.Circle((0.50, 0.50), 0.39, facecolor="none", edgecolor="#94A3B8", lw=0.6)
+    )
+    # Classic split cartographic North arrow (left dark navy, right white)
+    left_half = patches.Polygon([(0.50, 0.84), (0.35, 0.35), (0.50, 0.44)], closed=True, facecolor="#0F172A", edgecolor="#0F172A", lw=0.7)
+    right_half = patches.Polygon([(0.50, 0.84), (0.65, 0.35), (0.50, 0.44)], closed=True, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.7)
+    ax.add_patch(left_half)
+    ax.add_patch(right_half)
+    ax.text(0.50, 0.21, "N", color="#0F172A", fontsize=8.8, fontweight="bold", ha="center", va="center")
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="PNG", dpi=dpi, transparent=True)
+    plt.close(fig)
+    buf.seek(0)
+    return Image.open(buf).convert("RGBA").resize((size_px, size_px), Image.Resampling.LANCZOS)
+
+
+def _render_graticule_collar_png(
+    out_path: Any,
+    *,
+    frame_w: int,
+    frame_h: int,
+    collar_l: int,
+    collar_t: int,
+    out_w: int,
+    out_h: int,
+    fw: float,
+    fs: float,
+    fe: float,
+    fn: float,
+    lon_ticks: list[float],
+    lon_step: float,
+    lat_ticks: list[float],
+    lat_step: float,
+    dpi: int,
+) -> None:
+    """Render crisp white cartographic coordinate collar with Lat/Lon ticks and labels on all 4 edges."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import patches
+
+    fig = plt.figure(figsize=(frame_w / dpi, frame_h / dpi), dpi=dpi, facecolor="#FFFFFF")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="#FFFFFF")
+    ax.set_xlim(0, frame_w)
+    ax.set_ylim(frame_h, 0)  # top-down pixel coordinates matching PIL sheet exactly
+    ax.axis("off")
+
+    scale = dpi / 150.0
+    tick_len = 5.5 * scale
+    x_left = float(collar_l)
+    x_right = float(collar_l + out_w)
+    y_top = float(collar_t)
+    y_bot = float(collar_t + out_h)
+
+    # Outer subtle collar frame + crisp inner map neatline frame
+    ax.add_patch(
+        patches.Rectangle((0.5, 0.5), frame_w - 1.0, frame_h - 1.0, fill=False, edgecolor="#CBD5E1", lw=0.8)
+    )
+    ax.add_patch(
+        patches.Rectangle((x_left - 1.0, y_top - 1.0), out_w + 2.0, out_h + 2.0, fill=False, edgecolor="#334155", lw=1.2)
+    )
+
+    for lon in lon_ticks:
+        px = x_left + (lon - fw) / max(fe - fw, 1e-9) * out_w
+        lbl = _format_coord_label(lon, is_lat=False, step=lon_step)
+        ax.plot([px, px], [y_top - tick_len, y_top], color="#334155", lw=0.9)
+        ax.plot([px, px], [y_bot, y_bot + tick_len], color="#334155", lw=0.9)
+        ax.text(px, y_top - tick_len - 2.5 * scale, lbl, color="#1E293B", fontsize=6.4, ha="center", va="bottom")
+        ax.text(px, y_bot + tick_len + 2.5 * scale, lbl, color="#1E293B", fontsize=6.4, ha="center", va="top")
+
+    for lat in lat_ticks:
+        py = y_top + (fn - lat) / max(fn - fs, 1e-9) * out_h
+        lbl = _format_coord_label(lat, is_lat=True, step=lat_step)
+        ax.plot([x_left - tick_len, x_left], [py, py], color="#334155", lw=0.9)
+        ax.plot([x_right, x_right + tick_len], [py, py], color="#334155", lw=0.9)
+        ax.text(x_left - tick_len - 3.0 * scale, py, lbl, color="#1E293B", fontsize=6.4, ha="right", va="center")
+
+    fig.savefig(out_path, dpi=dpi, facecolor="#FFFFFF")
+    plt.close(fig)
 
 
 def _render_geopdf_header_png(
@@ -471,6 +729,7 @@ def _render_geopdf_header_png(
     height_px: int,
     title: str,
     subtitle: str,
+    dpi: int = 150,
 ) -> None:
     import matplotlib
 
@@ -478,7 +737,6 @@ def _render_geopdf_header_png(
     import matplotlib.pyplot as plt
     from matplotlib import patches
 
-    dpi = 150
     fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F8FAFC")
     ax = fig.add_axes([0, 0, 1, 1], facecolor="#F8FAFC")
     ax.set_xlim(0, 1)
@@ -489,18 +747,13 @@ def _render_geopdf_header_png(
     ax.add_patch(patches.Rectangle((0.0, 0.0), 0.008, 1.0, facecolor="#0284C7", edgecolor="none"))
     ax.add_patch(patches.Rectangle((0.001, 0.01), 0.998, 0.98, fill=False, edgecolor="#CBD5E1", lw=1.0))
 
-    title_size = 12.2 if len(title) <= 58 else (10.5 if len(title) <= 78 else 9.2)
-    ax.text(0.024, 0.66, title, color="#0F172A", fontsize=title_size, fontweight="bold", va="center")
-    ax.text(0.024, 0.27, subtitle, color="#334155", fontsize=8.4, va="center")
+    title_size = 12.2 if len(title) <= 64 else (10.5 if len(title) <= 84 else 9.2)
+    ax.text(0.022, 0.66, title, color="#0F172A", fontsize=title_size, fontweight="bold", va="center")
+    ax.text(0.022, 0.27, subtitle, color="#334155", fontsize=8.4, va="center")
 
-    # Clean dark-navy North arrow on top right
-    ax.annotate(
-        "",
-        xy=(0.962, 0.86),
-        xytext=(0.962, 0.34),
-        arrowprops={"arrowstyle": "-|>", "color": "#0F172A", "lw": 1.8},
-    )
-    ax.text(0.962, 0.17, "N", color="#0F172A", fontsize=9.0, fontweight="bold", ha="center", va="center")
+    # Right cartographic badge (North arrow lives inside the map frame)
+    ax.text(0.982, 0.68, "FLOOD MAPPER", color="#0369A1", fontsize=7.6, fontweight="bold", ha="right", va="center")
+    ax.text(0.982, 0.30, f"ISO 32000 · {dpi} DPI", color="#64748B", fontsize=6.8, ha="right", va="center")
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
     plt.close(fig)
@@ -511,10 +764,12 @@ def _render_geopdf_footer_png(
     *,
     width_px: int,
     height_px: int,
+    map_width_px: int,
     roi_bounds_wgs84: tuple[float, float, float, float],
     frame_bounds_wgs84: tuple[float, float, float, float],
     has_basemap: bool,
     opacity_pct: int,
+    dpi: int = 150,
 ) -> None:
     import matplotlib
 
@@ -522,7 +777,6 @@ def _render_geopdf_footer_png(
     import matplotlib.pyplot as plt
     from matplotlib import patches
 
-    dpi = 150
     fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F8FAFC")
     ax = fig.add_axes([0, 0, 1, 1], facecolor="#F8FAFC")
     ax.set_xlim(0, 1)
@@ -546,20 +800,21 @@ def _render_geopdf_footer_png(
     ax.text(
         0.02,
         0.27,
-        f"{base_lbl}  |  Opacidad de capas: {opacity_pct}%",
+        f"{base_lbl}  |  Opacidad: {opacity_pct}%  |  {dpi} DPI",
         color="#475569",
-        fontsize=6.7,
+        fontsize=6.6,
         va="center",
     )
 
-    # Graphic scale bar cleanly separated on the right side
+    # Exact graphic scale bar proportional to actual map viewport width (accounting for collar width)
     lat_mid = 0.5 * (fs + fn)
-    bar_frac, bar_lbl = _compute_scale_bar(fw, fe, lat_mid, width_px)
+    bar_frac_map, bar_lbl = _compute_scale_bar(fw, fe, lat_mid, map_width_px)
+    bar_frac_footer = bar_frac_map * (float(map_width_px) / max(float(width_px), 1.0))
     x1 = 0.975
-    x0 = max(0.755, x1 - bar_frac)
+    x0 = max(0.68, x1 - bar_frac_footer)
     xm = 0.5 * (x0 + x1)
-    ax.add_patch(patches.Rectangle((x0, 0.28), xm - x0, 0.18, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
-    ax.add_patch(patches.Rectangle((xm, 0.28), x1 - xm, 0.18, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
+    ax.add_patch(patches.Rectangle((x0, 0.26), xm - x0, 0.20, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
+    ax.add_patch(patches.Rectangle((xm, 0.26), x1 - xm, 0.20, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
     ax.text(x0, 0.70, "0", color="#0F172A", fontsize=6.7, ha="left", va="center")
     ax.text(x1, 0.70, bar_lbl, color="#0F172A", fontsize=6.7, fontweight="bold", ha="right", va="center")
 
@@ -574,6 +829,8 @@ def _render_geopdf_legend_png(
     height_px: int,
     legend_entries: list[dict[str, Any]],
     res: dict[str, Any],
+    dpi: int = 150,
+    extra_kpis: list[str] | None = None,
 ) -> None:
     import matplotlib
 
@@ -583,7 +840,6 @@ def _render_geopdf_legend_png(
     from matplotlib import patches
     from matplotlib.colors import LinearSegmentedColormap
 
-    dpi = 150
     fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="#F8FAFC")
     ax = fig.add_axes([0, 0, 1, 1], facecolor="#F8FAFC")
     ax.set_xlim(0, 1)
@@ -595,25 +851,45 @@ def _render_geopdf_legend_png(
     ax.text(0.06, 0.962, "REFERENCIAS", color="#0F172A", fontsize=9.2, fontweight="bold", va="top")
     ax.plot([0.06, 0.94], [0.928, 0.928], color="#CBD5E1", lw=0.9)
 
+    summary = res["summary"]
+    conf = summary["confidence"]
+    live_m = res.get("live_metrics")
+    kpi_lines = [
+        f"Inundación nueva: {summary['flooded_ha']:,.1f} ha ({summary['flooded_pct_of_valid']:.1f}%)",
+        f"Alta confianza (P>=0.8): {conf['high_conf_ha']:,.1f} ha",
+        f"Agua permanente: {summary['perm_water_ha']:,.1f} ha",
+        f"Polígonos / Focos: {summary['flood_polygon_count']:,}",
+        f"AOI total: {summary['aoi_ha']:,.1f} ha",
+    ]
+    if extra_kpis:
+        kpi_lines.extend(extra_kpis)
+    if live_m is not None:
+        kpi_lines.append(f"Flood IoU (LabelHand): {live_m['iou']:.4f}")
+
+    kpi_block_h = 0.115 + 0.032 * len(kpi_lines)
+    y_kpi = min(0.37, max(0.28, kpi_block_h))
+    avail_leg_h = max(0.32, 0.892 - (y_kpi + 0.035))
+
     y = 0.892
-    step = min(0.058, 0.56 / max(len(legend_entries), 1))
+    step = min(0.055, avail_leg_h / max(len(legend_entries), 1))
+    lbl_fs = 7.2 if len(legend_entries) <= 9 else 6.6
     for item in legend_entries:
         kind = item["kind"]
         label = item["label"]
         if kind == "box":
             rect = patches.Rectangle(
-                (0.06, y - 0.017),
+                (0.06, y - 0.016),
                 0.10,
-                0.025,
+                0.023,
                 facecolor=item["color"],
                 edgecolor=item.get("edge", "#475569"),
                 linewidth=item.get("lw", 0.9),
                 linestyle=item.get("ls", "-"),
             )
             ax.add_patch(rect)
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=7.3, va="center")
+            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "circle":
-            diam_x = 0.036
+            diam_x = 0.034
             diam_y = diam_x * (width_px / max(height_px, 1))
             circ = patches.Ellipse(
                 (0.11, y - 0.004),
@@ -624,46 +900,33 @@ def _render_geopdf_legend_png(
                 linewidth=0.9,
             )
             ax.add_patch(circ)
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=7.3, va="center")
+            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "gradient":
             cmap = LinearSegmentedColormap.from_list("r", item["colors"])
             grad = np.linspace(0, 1, 64).reshape(1, -1)
-            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.06, 0.16, y - 0.017, y + 0.008], zorder=3)
+            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.06, 0.16, y - 0.016, y + 0.007], zorder=3)
             ax.add_patch(
-                patches.Rectangle((0.06, y - 0.017), 0.10, 0.025, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
+                patches.Rectangle((0.06, y - 0.016), 0.10, 0.023, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
             )
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=7.1, va="center")
+            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs - 0.1, va="center")
         y -= step
 
     # Operational KPI summary block at bottom of sidebar
-    summary = res["summary"]
-    conf = summary["confidence"]
-    live_m = res.get("live_metrics")
-    y_kpi = min(y - 0.018, 0.31)
     ax.plot([0.06, 0.94], [y_kpi + 0.014, y_kpi + 0.014], color="#CBD5E1", lw=0.9)
-    ax.text(0.06, y_kpi - 0.004, "RESUMEN OPERATIVO (UTM)", color="#0369A1", fontsize=8.2, fontweight="bold", va="top")
+    ax.text(0.06, y_kpi - 0.004, "RESUMEN OPERATIVO (UTM)", color="#0369A1", fontsize=8.0, fontweight="bold", va="top")
 
-    kpi_lines = [
-        f"Inundación nueva: {summary['flooded_ha']:,.1f} ha ({summary['flooded_pct_of_valid']:.1f}%)",
-        f"Alta confianza (P>=0.8): {conf['high_conf_ha']:,.1f} ha",
-        f"Agua permanente: {summary['perm_water_ha']:,.1f} ha",
-        f"Polígonos / Focos: {summary['flood_polygon_count']:,}",
-        f"AOI total: {summary['aoi_ha']:,.1f} ha",
-    ]
-    if live_m is not None:
-        kpi_lines.append(f"Flood IoU (LabelHand): {live_m['iou']:.4f}")
-
-    yk = y_kpi - 0.040
+    yk = y_kpi - 0.036
+    kpi_step = min(0.033, (yk - 0.072) / max(len(kpi_lines), 1))
     for line in kpi_lines:
-        ax.text(0.06, yk, line, color="#334155", fontsize=7.1, va="top")
-        yk -= 0.034
+        ax.text(0.06, yk, line, color="#334155", fontsize=6.9, va="top")
+        yk -= kpi_step
 
     ax.text(
         0.06,
-        0.024,
+        0.022,
         "Nota: detecta agua superficial presente en la\nfecha satelital; no predice riesgo futuro.",
         color="#64748B",
-        fontsize=6.3,
+        fontsize=6.2,
         va="bottom",
     )
 
@@ -681,12 +944,14 @@ def build_geopdf_map(
     custom_title: str | None = None,
     include_basemap: bool = True,
     show_roi_outline: bool = True,
+    dpi: int = 150,
+    buffer_m: int | None = None,
 ) -> bytes:
-    """Export a print-ready ISO 32000 Georeferenced GeoPDF (`.pdf`) containing:
+    """Export a print-ready ISO 32000 Georeferenced GeoPDF (`.pdf`) at 150 or 300 DPI containing:
     - Surrounding Esri World Imagery satellite context outside the ROI (optional)
-    - Clipped active ROI overlays and dashed ROI boundary
-    - Dynamic location title, readable model subtitle, North arrow, and bottom EPSG + scale bar
-    - Crisp light-themed `REFERENCIAS` panel with cartographic symbols and UTM KPI summary."""
+    - Clipped active ROI overlays, optional topographic lowland buffer, and dashed ROI boundary
+    - Internal cartographic North rose inside the map frame and 4-edge Lat/Lon graticule collar
+    - Dynamic location title, readable model subtitle, exact graphic scale bar, and light `REFERENCIAS` panel."""
     import math
     import tempfile
     from pathlib import Path
@@ -696,11 +961,13 @@ def build_geopdf_map(
     from PIL import Image, ImageDraw
     from rasterio.shutil import copy as rio_copy
     from rasterio.transform import Affine
+    from shapely.geometry import shape as shapely_shape
 
     from app.layers import (
         FLOOD_WATER_RGB,
         MODEL2_WATER_RGB,
         PERM_WATER_RGB,
+        cmap_hex_stops,
         render_comparison_rgba,
         render_error_map_rgba,
         render_hand_rgba,
@@ -716,6 +983,8 @@ def build_geopdf_map(
     sc = res["scene"]
     valid_mask = res["valid_mask"]
     op = max(0.30, min(float(mask_opacity), 1.0))
+    dpi_val = 300 if int(dpi) >= 250 else 150
+    scale = dpi_val / 150.0
 
     # Expand map frame around ROI (~26% padding per side) so surrounding satellite context is visible
     rw, rs, re_, rn = sc.bounds_wgs84
@@ -727,17 +996,17 @@ def build_geopdf_map(
     fs = max(-85.0, rs - margin * lat_span)
     fn = min(85.0, rn + margin * lat_span)
 
-    # True ground aspect ratio (accounting for cos(lat)) so cities/squares aren't stretched
+    # True ground aspect ratio (accounting for cos(lat)) scaled cleanly to 150 or 300 DPI
     lat_mid = 0.5 * (fs + fn)
     ground_w = (fe - fw) * max(0.15, math.cos(math.radians(lat_mid)))
     ground_h = fn - fs
     aspect = max(0.68, min(1.50, ground_w / max(ground_h, 1e-6)))
     if aspect >= 1.0:
-        out_w = 760
-        out_h = max(480, round(out_w / aspect))
+        out_w = round(760 * scale)
+        out_h = max(round(480 * scale), round(out_w / aspect))
     else:
-        out_h = 720
-        out_w = max(500, round(out_h * aspect))
+        out_h = round(720 * scale)
+        out_w = max(round(500 * scale), round(out_h * aspect))
 
     # 1. Surrounding satellite basemap (Esri World Imagery) or clean light neutral fallback
     basemap_img = (
@@ -767,6 +1036,7 @@ def build_geopdf_map(
         map_rgb[roi_y0:roi_y1, roi_x0:roi_x1] = _alpha_composite_rgb(sub, ov_arr, opacity_scale)
 
     legend_entries: list[dict[str, Any]] = []
+    extra_kpis: list[str] = []
     if show_roi_outline:
         legend_entries.append(
             {"kind": "box", "color": "none", "edge": "#D97706", "ls": "--", "lw": 1.3, "label": "Área de interés (ROI)"}
@@ -776,38 +1046,80 @@ def build_geopdf_map(
     if "s2_rgb" in active_layers and sc.s2 is not None:
         _paste_roi_layer(render_s2_rgb_rgba(sc.s2, valid_mask=valid_mask), 1.0)
         legend_entries.append({"kind": "box", "color": "#4B7A47", "label": "Sentinel-2 RGB Natural"})
-    if "s1_sar" in active_layers and sc.s1 is not None:
+    if "s1_sar" in active_layers and sc.s1 is not None and np.any(np.isfinite(sc.s1)):
         _paste_roi_layer(render_s1_rgba(sc.s1, valid_mask=valid_mask), 0.92)
         legend_entries.append(
             {"kind": "gradient", "colors": ["#111827", "#6B7280", "#F9FAFB"], "label": "S1 SAR (Oscuro=agua · Claro=urbano)"}
         )
 
-    # 3. Spectral indices & terrain (strictly clipped to valid_mask)
+    # 3. Spectral indices & terrain (synced 1:1 with matplotlib colormaps in app/layers.py)
     if "mndwi" in active_layers and sc.s2 is not None:
         _paste_roi_layer(render_water_index_rgba(sc.s2, index="mndwi", valid_mask=valid_mask), 0.80)
         legend_entries.append(
-            {"kind": "gradient", "colors": ["#8C510A", "#F5F5F5", "#0066DC"], "label": "MNDWI (-0.5 seco -> +0.5 agua)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "MNDWI (-0.5 seco -> +0.5 agua)"}
         )
     if "ndwi" in active_layers and sc.s2 is not None:
         _paste_roi_layer(render_water_index_rgba(sc.s2, index="ndwi", valid_mask=valid_mask), 0.80)
         legend_entries.append(
-            {"kind": "gradient", "colors": ["#8C510A", "#F5F5F5", "#0066DC"], "label": "NDWI (-0.5 seco -> +0.5 agua)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "NDWI (-0.5 seco -> +0.5 agua)"}
         )
     if "hand" in active_layers and sc.terrain is not None:
         _paste_roi_layer(render_hand_rgba(sc.terrain, valid_mask=valid_mask), 0.72)
         legend_entries.append(
-            {"kind": "gradient", "colors": ["#146EE0", "#78D078", "#E6A030"], "label": "HAND (0 m drenaje -> >=25 m)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("hand"), "label": "HAND (0 m drenaje -> >=25 m)"}
         )
     if "low_hand" in active_layers and sc.terrain is not None:
         _paste_roi_layer(render_low_hand_rgba(sc.terrain, valid_mask=valid_mask), 0.70, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#6366F1", "label": "Zonas bajas (HAND < 2 m)"})
+        legend_entries.append({"kind": "box", "color": "#6366F1", "label": "Zonas bajas (HAND <= 2 m)"})
     if "slope" in active_layers and sc.terrain is not None:
         _paste_roi_layer(render_slope_rgba(sc.terrain, valid_mask=valid_mask), 0.72)
         legend_entries.append(
-            {"kind": "gradient", "colors": ["#1EC85A", "#E6D228", "#DC2626"], "label": "Pendiente (0° plano -> >=20°)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("slope"), "label": "Pendiente (0° plano -> >=20°)"}
         )
 
-    # 4. Water / flood masks & validation layers
+    # 4. Optional Topographic Lowland Buffer (Option A: Buffer UTM + HAND <= 2 m)
+    lowland_rings: list[list[tuple[float, float]]] = []
+    if "lowland_buffer" in active_layers and buffer_m and int(buffer_m) > 0:
+        buf_bytes, buf_ha, buf_is_topo = build_lowland_buffer_geojson(
+            getattr(res["post"], "flood_gdf", None),
+            buffer_m=float(buffer_m),
+            terrain=sc.terrain,
+            profile=getattr(sc, "profile", None),
+            valid_mask=valid_mask,
+            flood_mask=res["post"].flood_mask,
+            perm_water_mask=res["post"].perm_water_mask,
+        )
+        buf_fc = json.loads(buf_bytes.decode("utf-8"))
+        buf_geoms = [shapely_shape(f["geometry"]) for f in buf_fc.get("features", []) if f.get("geometry")]
+        if buf_geoms:
+            from rasterio.features import rasterize
+            from rasterio.transform import from_bounds as rio_from_bounds
+
+            frame_tf = rio_from_bounds(fw, fs, fe, fn, out_w, out_h)
+            buf_mask_frame = rasterize(
+                [(g, 1) for g in buf_geoms],
+                out_shape=(out_h, out_w),
+                transform=frame_tf,
+                fill=0,
+                dtype="uint8",
+            )
+            buf_rgba = render_mask_rgba(buf_mask_frame, rgb=(245, 158, 11), alpha=125)
+            map_rgb = _alpha_composite_rgb(map_rgb, buf_rgba, op)
+            for g in buf_geoms:
+                parts = list(g.geoms) if hasattr(g, "geoms") else [g]
+                for part in parts:
+                    if hasattr(part, "exterior"):
+                        lowland_rings.append([(float(x), float(y)) for x, y in part.exterior.coords])
+
+        buf_lbl = (
+            f"Franja cota baja (+{int(buffer_m)}m · HAND<=2m)"
+            if buf_is_topo
+            else f"Perímetro UTM (+{int(buffer_m)}m · sin HAND)"
+        )
+        legend_entries.append({"kind": "box", "color": "#FCD34D", "edge": "#D97706", "ls": "--", "lw": 1.1, "label": buf_lbl})
+        extra_kpis.append(f"Franja cota baja (+{int(buffer_m)} m): {buf_ha:,.1f} ha")
+
+    # 5. Water / flood masks & validation layers
     perm_mask = res["post"].perm_water_mask
     if "perm_water" in active_layers and perm_mask is not None and perm_mask.any():
         _paste_roi_layer(render_mask_rgba(perm_mask, rgb=PERM_WATER_RGB, alpha=220), op, nearest=True)
@@ -822,7 +1134,7 @@ def build_geopdf_map(
     if "proba" in active_layers:
         _paste_roi_layer(render_probability_rgba(res["proba"], valid_mask), op)
         legend_entries.append(
-            {"kind": "gradient", "colors": ["#B4EBFF", "#0F4CFF"], "label": "Probabilidad (0.25 -> >=0.80)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("proba"), "label": "Probabilidad (0.25 -> >=0.80)"}
         )
 
     if "flood_m2" in active_layers and res2 is not None:
@@ -849,46 +1161,101 @@ def build_geopdf_map(
     if has_basemap:
         legend_entries.append({"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Imagen satelital lindera (Esri)"})
 
-    pil_map = Image.fromarray(map_rgb, mode="RGB")
-    draw = ImageDraw.Draw(pil_map)
+    # Subtle internal graticule ticks/hairlines on the map viewport (pixel-center exact)
+    lon_ticks, lon_step = _nice_graticule_ticks(fw, fe, target_n=4)
+    lat_ticks, lat_step = _nice_graticule_ticks(fs, fn, target_n=4)
+
+    pil_map = Image.fromarray(map_rgb, mode="RGB").convert("RGBA")
+    grid_overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    grid_draw = ImageDraw.Draw(grid_overlay)
 
     def _wgs84_to_px(lon: float, lat: float) -> tuple[float, float]:
-        px = (lon - fw) / max(fe - fw, 1e-9) * (out_w - 1)
-        py = (fn - lat) / max(fn - fs, 1e-9) * (out_h - 1)
+        px = (lon - fw) / max(fe - fw, 1e-9) * out_w - 0.5
+        py = (fn - lat) / max(fn - fs, 1e-9) * out_h - 0.5
         return px, py
 
-    # 5. Draw dashed ROI polygon boundary over the map
+    hair_color = (255, 255, 255, 70) if has_basemap else (71, 85, 105, 65)
+    grid_w = max(1, round(scale))
+    for lon in lon_ticks:
+        gx, _ = _wgs84_to_px(lon, lat_mid)
+        grid_draw.line([(gx, 0), (gx, out_h - 1)], fill=hair_color, width=grid_w)
+    for lat in lat_ticks:
+        _, gy = _wgs84_to_px(0.5 * (fw + fe), lat)
+        grid_draw.line([(0, gy), (out_w - 1, gy)], fill=hair_color, width=grid_w)
+    pil_map = Image.alpha_composite(pil_map, grid_overlay).convert("RGB")
+
+    draw = ImageDraw.Draw(pil_map)
+    line_w = max(2, round(2 * scale))
+
+    # Draw dashed outline of lowland buffer if present
+    for ring in lowland_rings:
+        pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
+        _draw_dashed_polyline(
+            draw,
+            pts,
+            color=(217, 119, 6),
+            halo_color=(255, 255, 255),
+            width=max(1, round(1.4 * scale)),
+            dash_px=6.0 * scale,
+            gap_px=4.0 * scale,
+        )
+
+    # 6. Draw dashed ROI polygon boundary over the map
     if show_roi_outline:
         for ring in _extract_roi_outline_wgs84(sc, valid_mask):
             pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
-            _draw_dashed_polyline(draw, pts, color=(217, 119, 6), halo_color=(255, 255, 255), width=2)
+            _draw_dashed_polyline(
+                draw,
+                pts,
+                color=(217, 119, 6),
+                halo_color=(255, 255, 255),
+                width=line_w,
+                dash_px=9.0 * scale,
+                gap_px=5.0 * scale,
+            )
 
-    # 6. Draw Top-5 Hotspot markers directly on the georeferenced map frame
+    # 7. Draw Top-5 Hotspot markers directly on the georeferenced map frame
     if "hotspots" in active_layers and res["summary"].get("hotspots"):
+        r = max(7, round(8 * scale))
         for hs in res["summary"]["hotspots"][:5]:
             px_x, px_y = _wgs84_to_px(hs["lon"], hs["lat"])
-            r = 8
             draw.ellipse(
                 (round(px_x) - r, round(px_y) - r, round(px_x) + r, round(px_y) + r),
                 fill=(255, 87, 34),
                 outline=(255, 255, 255),
-                width=2,
+                width=line_w,
             )
         legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "Focos críticos (Top 5)"})
 
-    # 7. Assemble print-ready light cartographic sheet (150 DPI) with exact EPSG:4326 Affine + NEATLINE
-    dpi = 150
-    pad = 28
-    hdr_h = 114
-    ftr_h = 56
-    leg_w = 435
-    gap = 18
+    # 8. Composite crisp cartographic North rose INSIDE the map frame (top-right corner)
+    north_sz = round(58 * scale)
+    north_margin = round(12 * scale)
+    north_badge = _render_north_arrow_badge(north_sz, dpi_val)
+    pil_map_rgba = pil_map.convert("RGBA")
+    pil_map_rgba.alpha_composite(north_badge, (out_w - north_sz - north_margin, north_margin))
+    pil_map = pil_map_rgba.convert("RGB")
 
-    page_w = pad + out_w + gap + leg_w + pad
-    page_h = pad + hdr_h + gap + out_h + gap + ftr_h + pad
-    map_x0 = pad
-    map_y0 = pad + hdr_h + gap
-    sidebar_h = out_h + gap + ftr_h
+    # 9. Assemble print-ready light cartographic sheet (150 or 300 DPI) with exact EPSG:4326 Affine + NEATLINE
+    pad = round(28 * scale)
+    hdr_h = round(106 * scale)
+    ftr_h = round(56 * scale)
+    leg_w = round(435 * scale)
+    gap = round(18 * scale)
+    collar_l = round(68 * scale)
+    collar_r = round(18 * scale)
+    collar_t = round(26 * scale)
+    collar_b = round(26 * scale)
+
+    frame_w = collar_l + out_w + collar_r
+    frame_h = collar_t + out_h + collar_b
+
+    page_w = pad + frame_w + gap + leg_w + pad
+    page_h = pad + hdr_h + gap + frame_h + gap + ftr_h + pad
+    frame_x0 = pad
+    frame_y0 = pad + hdr_h + gap
+    map_x0 = frame_x0 + collar_l
+    map_y0 = frame_y0 + collar_t
+    sidebar_h = frame_h + gap + ftr_h
 
     # Resolve dynamic location title & human-readable model subtitle
     clean_custom = (custom_title or "").strip()
@@ -918,6 +1285,7 @@ def build_geopdf_map(
         hdr_png = tmp / "header.png"
         ftr_png = tmp / "footer.png"
         leg_png = tmp / "legend.png"
+        col_png = tmp / "collar.png"
         out_pdf = tmp / "flood_map.pdf"
 
         _render_geopdf_header_png(
@@ -926,15 +1294,36 @@ def build_geopdf_map(
             height_px=hdr_h,
             title=title,
             subtitle=subtitle,
+            dpi=dpi_val,
+        )
+        _render_graticule_collar_png(
+            col_png,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            collar_l=collar_l,
+            collar_t=collar_t,
+            out_w=out_w,
+            out_h=out_h,
+            fw=fw,
+            fs=fs,
+            fe=fe,
+            fn=fn,
+            lon_ticks=lon_ticks,
+            lon_step=lon_step,
+            lat_ticks=lat_ticks,
+            lat_step=lat_step,
+            dpi=dpi_val,
         )
         _render_geopdf_footer_png(
             ftr_png,
-            width_px=out_w,
+            width_px=frame_w,
             height_px=ftr_h,
+            map_width_px=out_w,
             roi_bounds_wgs84=sc.bounds_wgs84,
             frame_bounds_wgs84=(fw, fs, fe, fn),
             has_basemap=has_basemap,
             opacity_pct=int(op * 100),
+            dpi=dpi_val,
         )
         _render_geopdf_legend_png(
             leg_png,
@@ -942,26 +1331,22 @@ def build_geopdf_map(
             height_px=sidebar_h,
             legend_entries=legend_entries,
             res=res,
+            dpi=dpi_val,
+            extra_kpis=extra_kpis,
         )
 
         # Clean white print canvas
         sheet = Image.new("RGB", (page_w, page_h), (255, 255, 255))
         hdr_img = Image.open(hdr_png).convert("RGB").resize((page_w - 2 * pad, hdr_h), Image.Resampling.LANCZOS)
-        ftr_img = Image.open(ftr_png).convert("RGB").resize((out_w, ftr_h), Image.Resampling.LANCZOS)
+        col_img = Image.open(col_png).convert("RGB").resize((frame_w, frame_h), Image.Resampling.LANCZOS)
+        ftr_img = Image.open(ftr_png).convert("RGB").resize((frame_w, ftr_h), Image.Resampling.LANCZOS)
         leg_img = Image.open(leg_png).convert("RGB").resize((leg_w, sidebar_h), Image.Resampling.LANCZOS)
 
         sheet.paste(hdr_img, (pad, pad))
-        sheet.paste(pil_map, (map_x0, map_y0))
-        sheet.paste(ftr_img, (map_x0, map_y0 + out_h + gap))
-        sheet.paste(leg_img, (map_x0 + out_w + gap, map_y0))
-
-        # Crisp dark-slate frame around the georeferenced map viewport
-        frame_draw = ImageDraw.Draw(sheet)
-        frame_draw.rectangle(
-            (map_x0 - 1, map_y0 - 1, map_x0 + out_w, map_y0 + out_h),
-            outline=(71, 85, 105),
-            width=2,
-        )
+        sheet.paste(col_img, (frame_x0, frame_y0))
+        sheet.paste(pil_map, (map_x0, map_y0))  # Exact bit-for-bit georeferenced map viewport
+        sheet.paste(ftr_img, (frame_x0, frame_y0 + frame_h + gap))
+        sheet.paste(leg_img, (frame_x0 + frame_w + gap, frame_y0))
 
         # Exact Affine transform mapping pixel (map_x0..map_x0+out_w, map_y0..map_y0+out_h) -> expanded frame WGS84
         scale_x = (fe - fw) / out_w
@@ -989,7 +1374,7 @@ def build_geopdf_map(
             src_tif,
             out_pdf,
             driver="PDF",
-            DPI=dpi,
+            DPI=dpi_val,
             GEO_ENCODING="ISO32000",
             NEATLINE=neatline_wkt,
             TITLE=title,

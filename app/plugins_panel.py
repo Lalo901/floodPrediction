@@ -13,13 +13,14 @@ from typing import Any
 
 import streamlit as st
 
+from app.layers import cmap_css_gradient
 from core.analytics import compute_scene_reliability_badge
 from core.exports_gis import (
     build_executive_report_md,
     build_geopdf_map,
+    build_lowland_buffer_geojson,
     build_maplibre_style_layer,
     build_qgis_qml_style,
-    build_safety_buffer_geojson,
 )
 from plugins.manager import (
     install_whitelisted_plugin,
@@ -31,14 +32,25 @@ CATEGORIES = ["Todas", "Exportación", "Cartografía", "Vector", "Hidrología", 
 _MAX_BUFFER_CACHE_ENTRIES = 12
 
 
-def _get_cached_safety_buffer(res: dict[str, Any], buf_m: int) -> tuple[bytes, float]:
-    """Memoize metric UTM safety buffer per `(analysis_id, buf_m)` to avoid recomputing on every UI click."""
-    cache: dict[tuple[Any, int], tuple[bytes, float]] = st.session_state.setdefault("_buffer_cache", {})
-    key = (res.get("analysis_id"), buf_m)
+def get_cached_lowland_buffer(res: dict[str, Any], buf_m: int) -> tuple[bytes, float, bool]:
+    """Memoize topographic lowland buffer (`UTM + HAND <= 2 m`) per `(analysis_id, scene_id, buf_m)`."""
+    cache: dict[tuple[Any, Any, int], tuple[bytes, float, bool]] = st.session_state.setdefault(
+        "_lowland_buffer_cache", {}
+    )
+    sc = res["scene"]
+    key = (res.get("analysis_id"), getattr(sc, "scene_id", ""), int(buf_m))
     if key not in cache:
         if len(cache) >= _MAX_BUFFER_CACHE_ENTRIES:
             cache.clear()
-        cache[key] = build_safety_buffer_geojson(res["post"].flood_gdf, buffer_m=float(buf_m))
+        cache[key] = build_lowland_buffer_geojson(
+            res["post"].flood_gdf,
+            buffer_m=float(buf_m),
+            terrain=getattr(sc, "terrain", None),
+            profile=getattr(sc, "profile", None),
+            valid_mask=res.get("valid_mask"),
+            flood_mask=res["post"].flood_mask,
+            perm_water_mask=res["post"].perm_water_mask,
+        )
     return cache[key]
 
 
@@ -83,14 +95,15 @@ def render_references_popover_content(
     res: dict[str, Any] | None = None,
     res2: dict[str, Any] | None = None,
 ) -> None:
-    """Render full cartographic legend with exact geometric symbols and color ramps."""
+    """Render full cartographic legend synced 1:1 with matplotlib colormaps and interactive map layers."""
     m1_name = res["model_row"]["name"] if res else "Modelo 1"
     m2_name = res2["model_row"]["name"] if res2 else "Modelo 2"
 
     sections = [
         "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>CLASIFICACIÓN Y FOCOS</div>",
-        _swatch_row(_box_sym("rgba(0,180,255,0.85)", "#0077B6"), f"Inundación detectada ({m1_name})", "Agua nueva detectada sobre el área de interés"),
-        _swatch_row(_box_sym("rgba(15,61,145,0.92)", "#60A5FA"), "Agua permanente (JRC + MERIT)", "Ríos, lagos y cuerpos de agua permanentes"),
+        _swatch_row(_box_sym("rgba(0,180,255,0.75)", "#0284C7"), f"Inundación detectada ({m1_name})", "Polígonos interactivos (pasar el mouse o clic para ha y confianza)"),
+        _swatch_row(_box_sym("rgba(15,61,145,0.92)", "#60A5FA"), "Agua permanente (JRC 30m + MERIT)", "Ríos, lagos y cuerpos de agua permanentes"),
+        _swatch_row(_box_sym("rgba(245,158,11,0.38)", "#D97706", dashed=True), "Franja cota baja (Buffer UTM + HAND <= 2 m)", "Terreno seco adyacente sin barrera topográfica (opcional; no es simulación hidráulica)"),
         _swatch_row(_box_sym("rgba(168,85,247,0.82)", "#D8B4FE"), f"Inundación secundaria ({m2_name})", "Capa individual al comparar 2 modelos"),
         _swatch_row(_circle_sym("#FF5722", "#FFFFFF"), "Focos críticos (Top 5)", "Polígonos inundados de mayor área (borde amarillo = enfocado)"),
         _swatch_row(_box_sym("rgba(0,180,255,0.14)", "#00B4FF", dashed=True), "Área de interés (AOI)", "Polígono o encuadre analizado"),
@@ -103,12 +116,12 @@ def render_references_popover_content(
         _swatch_row(_box_sym("#EF4444", "#FCA5A5"), "FP (Falso positivo)", "Predicho como agua, etiquetado seco"),
         _swatch_row(_box_sym("#FACC15", "#FEF08A"), "FN (Falso negativo)", "Agua real omitida por el modelo"),
         "<hr style='border:0;border-top:1px solid #334155;margin:8px 0'>",
-        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>TERRENO, ÍNDICES Y CONFIANZA</div>",
-        _swatch_row(_grad_sym("linear-gradient(90deg,#B4EBFF,#0F4CFF)"), "Probabilidad / Confianza", "Celeste P = 0.25 → Azul profundo P ≥ 0.80"),
-        _swatch_row(_grad_sym("linear-gradient(90deg,#8C510A,#F5F5F5,#0066DC)"), "MNDWI / NDWI (Sentinel-2)", "Marrón seco (-0.5) → Blanco (0) → Azul agua (+0.5)"),
-        _swatch_row(_grad_sym("linear-gradient(90deg,#146EE0,#78D078,#E6A030)"), "HAND (Altura sobre drenaje)", "Azul 0 m (drenaje) → Verde → Ocre ≥ 25 m"),
-        _swatch_row(_box_sym("rgba(99,102,241,0.65)", "#818CF8"), "Zonas bajas (HAND < 2 m)", "Depresiones topográficas próximas al cauce"),
-        _swatch_row(_grad_sym("linear-gradient(90deg,#1EC85A,#E6D228,#DC2626)"), "Pendiente (Slope °)", "Verde 0° (plano) → Amarillo → Rojo ≥ 20°"),
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>TERRENO, ÍNDICES Y CONFIANZA (MATPLOTLIB)</div>",
+        _swatch_row(_grad_sym(cmap_css_gradient("proba")), "Probabilidad / Confianza (YlGnBu)", "Agua clara P = 0.25 → Azul profundo P ≥ 0.80"),
+        _swatch_row(_grad_sym(cmap_css_gradient("water_index")), "MNDWI / NDWI (BrBG · Sentinel-2)", "Marrón seco (-0.5) → Blanco (0) → Turquesa/agua (+0.5)"),
+        _swatch_row(_grad_sym(cmap_css_gradient("hand")), "HAND — Altura sobre drenaje (terrain)", "Azul 0 m (drenaje) → Verde → Tierra ≥ 25 m"),
+        _swatch_row(_box_sym("rgba(99,102,241,0.65)", "#818CF8"), "Zonas bajas (HAND <= 2 m)", "Depresiones topográficas próximas al cauce"),
+        _swatch_row(_grad_sym(cmap_css_gradient("slope")), "Pendiente — Slope ° (RdYlGn_r)", "Verde 0° (plano) → Amarillo → Rojo ≥ 20°"),
         _swatch_row(_grad_sym("linear-gradient(90deg,#111827,#6B7280,#F9FAFB)"), "S1 SAR (Radar VV/VH)", "Oscuro = agua / superficie lisa → Claro = vegetación / urbano (atraviesa nubes)"),
     ]
     st.markdown("".join(sections), unsafe_allow_html=True)
@@ -134,7 +147,7 @@ def render_geopdf_export_section(
     res2: dict[str, Any] | None,
     key_prefix: str = "tools",
 ) -> None:
-    """Interactive layer picker + on-demand print-ready ISO 32000 Georeferenced GeoPDF generator."""
+    """Interactive layer picker + on-demand print-ready ISO 32000 Georeferenced GeoPDF generator (150/300 DPI)."""
     sc = res["scene"]
     m1_name = res["model_row"]["name"]
     stem = f"{sc.scene_id}_{m1_name}"
@@ -150,15 +163,24 @@ def render_geopdf_export_section(
         value=True,
         key=f"{key_prefix}_geopdf_basemap",
     )
+    dpi_pick = st.segmented_control(
+        "Resolución de impresión",
+        options=["150 DPI (Rápido)", "300 DPI (Impresión)"],
+        default="150 DPI (Rápido)",
+        key=f"{key_prefix}_geopdf_dpi",
+    ) or "150 DPI (Rápido)"
+    dpi_val = 300 if "300" in dpi_pick else 150
 
     available: dict[str, str] = {}
     if res["post"].perm_water_mask is not None and res["post"].perm_water_mask.any():
         available["Agua permanente"] = "perm_water"
     available[f"Inundación {m1_name}"] = "flood_m1"
     available["Focos críticos (Top 5)"] = "hotspots"
+    if len(res["post"].flood_gdf) > 0:
+        available["Franja cota baja (Buffer UTM + HAND)"] = "lowland_buffer"
     if sc.s2 is not None:
         available["Sentinel-2 RGB Natural"] = "s2_rgb"
-    if sc.s1 is not None:
+    if sc.s1 is not None and bool((sc.s1 == sc.s1).any()):
         available["S1 SAR (Radar VV/VH)"] = "s1_sar"
     available["Probabilidad / Confianza"] = "proba"
     if res2 is not None:
@@ -169,12 +191,13 @@ def render_geopdf_export_section(
         available["NDWI (Agua S2)"] = "ndwi"
     if sc.terrain is not None:
         available["HAND (m)"] = "hand"
-        available["Zonas bajas (HAND < 2 m)"] = "low_hand"
+        available["Zonas bajas (HAND <= 2 m)"] = "low_hand"
         available["Pendiente (Slope °)"] = "slope"
     if sc.label is not None:
         available["Errores (TP/FP/FN)"] = "error_map"
 
     # Clean operational defaults: Esri satellite base + ROI outline + permanent water + flood + hotspots
+    # (lowland_buffer stays OFF by default per Option A)
     defaults = [
         lbl
         for lbl, k in available.items()
@@ -192,6 +215,17 @@ def render_geopdf_export_section(
     )
     active_keys = [available[lbl] for lbl in picked_labels]
 
+    pdf_buf_m: int | None = None
+    if "lowland_buffer" in active_keys:
+        pdf_buf_m = int(
+            st.select_slider(
+                "Radio franja cota baja (m)",
+                options=[50, 100, 250, 500],
+                value=int(st.session_state.get("tool_buffer_m", 100)),
+                key=f"{key_prefix}_geopdf_buf_m",
+            )
+        )
+
     op_label = st.session_state.get("mask_opacity_label", "85%")
     op_val = {"40%": 0.40, "65%": 0.65, "85%": 0.85, "100%": 1.00}.get(op_label, 0.85)
     cache_sig = (
@@ -201,13 +235,15 @@ def render_geopdf_export_section(
         op_val,
         custom_title.strip(),
         include_basemap,
+        dpi_val,
+        pdf_buf_m,
     )
 
     if st.button("Generar GeoPDF para impresión", type="primary", width="stretch", key=f"{key_prefix}_gen_geopdf"):
         if not active_keys:
             st.warning("Selecciona al menos una capa.")
         else:
-            with st.spinner("Generando GeoPDF georreferenciado (ISO 32000)..."):
+            with st.spinner(f"Generando GeoPDF cartográfico ISO 32000 ({dpi_val} DPI)..."):
                 place_name = None if custom_title.strip() else _resolve_scene_place_name(sc)
                 pdf_bytes = build_geopdf_map(
                     res,
@@ -217,6 +253,8 @@ def render_geopdf_export_section(
                     place_name=place_name,
                     custom_title=custom_title.strip() or None,
                     include_basemap=include_basemap,
+                    dpi=dpi_val,
+                    buffer_m=pdf_buf_m,
                 )
             st.session_state[f"{key_prefix}_geopdf_bytes"] = pdf_bytes
             st.session_state[f"{key_prefix}_geopdf_sig"] = cache_sig
@@ -228,7 +266,7 @@ def render_geopdf_export_section(
         st.download_button(
             "Descargar GeoPDF (.pdf)",
             data=st.session_state[f"{key_prefix}_geopdf_bytes"],
-            file_name=f"{stem}_mapa_geopdf.pdf",
+            file_name=f"{stem}_mapa_{dpi_val}dpi_geopdf.pdf",
             mime="application/pdf",
             width="stretch",
             key=f"{key_prefix}_dl_geopdf",
@@ -243,35 +281,52 @@ def render_tools_popover_content(
     """Render operational GIS tools inside the top-bar `Herramientas` popover."""
     st.markdown("**Herramientas sobre la escena**")
     if res is None:
-        st.caption("Ejecuta primero una detección para habilitar GeoPDF, buffer UTM y conectores GIS.")
+        st.caption("Ejecuta primero una detección para habilitar GeoPDF, franja topográfica UTM y conectores GIS.")
         return
 
     sc = res["scene"]
     m_row = res["model_row"]
     stem = f"{sc.scene_id}_{m_row['name']}"
 
-    st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
-    render_geopdf_export_section(res=res, res2=res2, key_prefix="tools")
-
-    st.divider()
-
-    st.markdown("**Buffer de seguridad (UTM)**")
+    st.markdown("**Franja adyacente de cota baja (Buffer UTM + HAND)**")
     buf_m = st.select_slider(
-        "Radio del buffer (m)",
+        "Radio de proximidad (m)",
         options=[50, 100, 250, 500],
         value=100,
         key="tool_buffer_m",
     )
-    buf_bytes, buf_ha = _get_cached_safety_buffer(res, int(buf_m))
-    st.caption(f"Área total con franja +{buf_m} m: **{buf_ha:,.2f} ha**")
+    st.checkbox(
+        "Mostrar franja en el mapa (capa opcional)",
+        value=bool(st.session_state.get("map_show_lowland_buffer", False)),
+        key="map_show_lowland_buffer",
+        help=(
+            "Resalta en ámbar punteado el terreno seco contiguo al agua detectada que cumple "
+            "HAND <= 2 m y Pendiente <= 5°. No es una simulación hidráulica de crecida futura."
+        ),
+    )
+    buf_bytes, buf_ha, is_topo = get_cached_lowland_buffer(res, int(buf_m))
+    if is_topo:
+        st.caption(
+            f"Terreno seco adyacente (+{buf_m} m · HAND <= 2 m, Pendiente <= 5°): **{buf_ha:,.2f} ha** "
+            "*(no es simulación hidráulica)*."
+        )
+    else:
+        st.caption(
+            f"Perímetro geométrico exterior UTM (+{buf_m} m · sin terreno HAND): **{buf_ha:,.2f} ha**."
+        )
     st.download_button(
-        f"Descargar Buffer +{buf_m} m (.geojson)",
+        f"Descargar Franja +{buf_m} m (.geojson)",
         data=buf_bytes,
-        file_name=f"{stem}_buffer_{buf_m}m.geojson",
+        file_name=f"{stem}_franja_cota_baja_{buf_m}m.geojson",
         mime="application/geo+json",
         width="stretch",
         key="dl_safety_buffer",
     )
+
+    st.divider()
+
+    st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
+    render_geopdf_export_section(res=res, res2=res2, key_prefix="tools")
 
     st.divider()
 

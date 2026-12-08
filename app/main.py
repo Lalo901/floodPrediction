@@ -9,6 +9,7 @@ Map-first, icon-free desktop-GIS layout with:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -18,9 +19,10 @@ from typing import Any
 
 import folium
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import streamlit as st
-from folium.plugins import Draw
+from folium.plugins import Draw, Fullscreen, MousePosition
 from shapely.geometry import shape as shapely_shape
 from streamlit_folium import st_folium
 
@@ -46,6 +48,7 @@ from app.layers import (
     rgba_to_data_url,
 )
 from app.plugins_panel import (
+    get_cached_lowland_buffer,
     render_geopdf_export_section,
     render_plugins_popover_content,
     render_references_popover_content,
@@ -180,6 +183,16 @@ _LAYER_CONTROL_CSS = """
 .leaflet-control-layers-separator {
     border-top: 1px solid #374151 !important;
     margin: 4px 0 !important;
+}
+.leaflet-control-mouseposition {
+    background: rgba(15, 23, 42, 0.88) !important;
+    color: #F1F5F9 !important;
+    border: 1px solid #334155 !important;
+    border-radius: 4px !important;
+    padding: 2px 8px !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
+    font-size: 11px !important;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35) !important;
 }
 </style>
 """
@@ -371,7 +384,87 @@ def _build_base_explorer_map(
             draw_options={"polyline": False, "circle": False, "marker": False, "circlemarker": False},
         ).add_to(m)
 
+    _add_gis_controls(m)
     return m
+
+
+def _add_gis_controls(m: folium.Map) -> None:
+    """Attach standard desktop-GIS controls: Fullscreen toggle and live WGS84 MousePosition."""
+    Fullscreen(
+        position="topleft",
+        title="Pantalla completa",
+        title_cancel="Salir de pantalla completa",
+        force_separate_button=True,
+    ).add_to(m)
+    MousePosition(
+        position="bottomleft",
+        separator=" · ",
+        empty_string="WGS84: mover cursor",
+        lng_first=False,
+        num_digits=5,
+        prefix="WGS84 ",
+    ).add_to(m)
+
+
+def _get_cached_interactive_flood_geojson(
+    res: dict[str, Any],
+    *,
+    max_polygons: int = 250,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Build and cache a lightweight, topologically simplified GeoJSON dict for interactive hover/popup."""
+    cache: dict[tuple[Any, Any], tuple[dict[str, Any] | None, bool]] = st.session_state.setdefault(
+        "_flood_vector_cache", {}
+    )
+    scene: SceneBundle = res["scene"]
+    key = (res.get("analysis_id"), scene.scene_id)
+    if key in cache:
+        return cache[key]
+    if len(cache) >= 4:
+        cache.clear()
+
+    flood_gdf = res["post"].flood_gdf
+    if flood_gdf is None or len(flood_gdf) == 0:
+        cache[key] = (None, True)
+        return None, True
+
+    total_polys = len(flood_gdf)
+    is_complete = total_polys <= max_polygons
+    sub = flood_gdf.sort_values("area_ha", ascending=False).head(max_polygons).copy()
+    if sub.crs is not None and sub.crs.to_epsg() != 4326:
+        sub = sub.to_crs("EPSG:4326")
+
+    # Adaptive simplification (~0.75 px) keeps st_folium iframe snappy even on 35x35 km macro-basins
+    west, south, east, north = scene.bounds_wgs84
+    h_px, w_px = res["post"].flood_mask.shape
+    px_deg = max((east - west) / max(w_px, 1), (north - south) / max(h_px, 1))
+    sub["geometry"] = sub.geometry.simplify(px_deg * 0.75, preserve_topology=True)
+
+    has_centroids = "centroid_lat" in sub.columns and "centroid_lon" in sub.columns
+    if not has_centroids:
+        utm_crs = sub.estimate_utm_crs()
+        pts = sub.to_crs(utm_crs).geometry.centroid.to_crs("EPSG:4326")
+        sub["centroid_lat"] = [round(float(p.y), 5) for p in pts]
+        sub["centroid_lon"] = [round(float(p.x), 5) for p in pts]
+
+    has_conf = "conf_pct" in sub.columns
+    sub["zona"] = [f"Polígono #{i}" for i in range(1, len(sub) + 1)]
+    sub["area_txt"] = [f"{float(a):,.2f} ha" for a in sub["area_ha"]]
+    if has_conf:
+        sub["conf_txt"] = [
+            f"{float(c):.1f}% ({lvl})"
+            for c, lvl in zip(sub["conf_pct"], sub.get("conf_level", ["Alta"] * len(sub)), strict=True)
+        ]
+    else:
+        sub["conf_txt"] = "N/D"
+    sub["coords_txt"] = [
+        f"{float(lat):.5f}, {float(lon):.5f}"
+        for lat, lon in zip(sub["centroid_lat"], sub["centroid_lon"], strict=True)
+    ]
+
+    keep_cols = ["zona", "area_txt", "conf_txt", "coords_txt", "geometry"]
+    gj_dict = json.loads(sub[keep_cols].to_json())
+    cache[key] = (gj_dict, is_complete)
+    return gj_dict, is_complete
 
 
 def _get_cached_result_overlays(
@@ -394,7 +487,7 @@ def _get_cached_result_overlays(
         ),
         "proba": rgba_to_data_url(render_probability_rgba(res["proba"], vm)),
     }
-    if scene.s1 is not None:
+    if scene.s1 is not None and np.any(np.isfinite(scene.s1)):
         urls["s1"] = rgba_to_data_url(render_s1_rgba(scene.s1, valid_mask=vm))
     if scene.s2 is not None:
         urls["s2"] = rgba_to_data_url(render_s2_rgb_rgba(scene.s2, valid_mask=vm))
@@ -437,6 +530,8 @@ def _build_result_map(
     mask_opacity: float = 0.85,
     focused_hotspot: dict[str, Any] | None = None,
     enable_curtain: bool = False,
+    show_lowland_buffer: bool = False,
+    lowland_buffer_m: int = 100,
 ) -> folium.Map:
     scene: SceneBundle = res["scene"]
     west, south, east, north = scene.bounds_wgs84
@@ -471,21 +566,21 @@ def _build_result_map(
             show=("s1" not in urls),
         ).add_to(m)
         folium.raster_layers.ImageOverlay(
-            image=urls["mndwi"], bounds=img_bounds, name="MNDWI (Agua S2)", opacity=0.80, show=False
+            image=urls["mndwi"], bounds=img_bounds, name="MNDWI (Agua S2 · BrBG)", opacity=0.80, show=False
         ).add_to(m)
         folium.raster_layers.ImageOverlay(
-            image=urls["ndwi"], bounds=img_bounds, name="NDWI (Agua S2)", opacity=0.80, show=False
+            image=urls["ndwi"], bounds=img_bounds, name="NDWI (Agua S2 · BrBG)", opacity=0.80, show=False
         ).add_to(m)
 
     if "hand" in urls:
         folium.raster_layers.ImageOverlay(
-            image=urls["hand"], bounds=img_bounds, name="HAND (m)", opacity=0.70, show=False
+            image=urls["hand"], bounds=img_bounds, name="HAND (m · terrain)", opacity=0.70, show=False
         ).add_to(m)
         folium.raster_layers.ImageOverlay(
-            image=urls["low_hand"], bounds=img_bounds, name="Zonas bajas (HAND < 2m)", opacity=0.65, show=False
+            image=urls["low_hand"], bounds=img_bounds, name="Zonas bajas (HAND <= 2m)", opacity=0.65, show=False
         ).add_to(m)
         folium.raster_layers.ImageOverlay(
-            image=urls["slope"], bounds=img_bounds, name="Pendiente (Slope °)", opacity=0.70, show=False
+            image=urls["slope"], bounds=img_bounds, name="Pendiente (Slope ° · RdYlGn)", opacity=0.70, show=False
         ).add_to(m)
 
     if "perm" in urls:
@@ -493,19 +588,112 @@ def _build_result_map(
             image=urls["perm"], bounds=img_bounds, name="Agua permanente (Azul)", opacity=op, show=True
         ).add_to(m)
 
+    # Optional Topographic Lowland Buffer (Option A: Buffer UTM + HAND <= 2 m; OFF by default)
+    if res["post"].flood_gdf is not None and len(res["post"].flood_gdf) > 0:
+        buf_bytes, _buf_ha, buf_is_topo = get_cached_lowland_buffer(res, int(lowland_buffer_m))
+        buf_gj = json.loads(buf_bytes.decode("utf-8"))
+        if buf_gj.get("features"):
+            buf_name = (
+                f"Franja cota baja (+{int(lowland_buffer_m)}m · HAND<=2m)"
+                if buf_is_topo
+                else f"Perímetro UTM (+{int(lowland_buffer_m)}m · sin HAND)"
+            )
+            folium.GeoJson(
+                buf_gj,
+                name=buf_name,
+                show=bool(show_lowland_buffer),
+                style_function=lambda _f, _op=op: {
+                    "color": "#D97706",
+                    "weight": 1.6,
+                    "dashArray": "5,4",
+                    "fillColor": "#F59E0B",
+                    "fillOpacity": round(_op * 0.36, 2),
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["label", "area_ha", "nota"],
+                    aliases=["Capa:", "Área adyacente (ha):", "Alcance:"],
+                    localize=True,
+                ),
+            ).add_to(m)
+
     m1_name = res["model_row"]["name"]
-    folium.raster_layers.ImageOverlay(
-        image=urls["flood1"],
-        bounds=img_bounds,
-        name=f"Inundación {m1_name} (Cian)",
-        opacity=op,
-        show=(res2 is None),
-    ).add_to(m)
+    flood_gj, gj_is_complete = _get_cached_interactive_flood_geojson(res)
+
+    if flood_gj is not None and gj_is_complete:
+        # Exact EPSG:3857 vector rendering with hover highlight, tooltip & popup (zero double-opacity)
+        folium.GeoJson(
+            flood_gj,
+            name=f"Inundación {m1_name} (Cian)",
+            show=(res2 is None),
+            style_function=lambda _f, _op=op: {
+                "color": "#0284C7",
+                "weight": 1.2,
+                "fillColor": "#00B4FF",
+                "fillOpacity": round(_op * 0.72, 2),
+            },
+            highlight_function=lambda _f, _op=op: {
+                "color": "#FACC15",
+                "weight": 2.6,
+                "fillColor": "#38BDF8",
+                "fillOpacity": min(0.92, round(_op * 0.85, 2)),
+            },
+            tooltip=folium.GeoJsonTooltip(
+                fields=["zona", "area_txt", "conf_txt", "coords_txt"],
+                aliases=["Sector:", "Área:", "Confianza:", "Centroide (Lat, Lon):"],
+                sticky=True,
+            ),
+            popup=folium.GeoJsonPopup(
+                fields=["zona", "area_txt", "conf_txt", "coords_txt"],
+                aliases=["Sector", "Área inundada", "Confianza modelo", "Coordenadas WGS84"],
+            ),
+        ).add_to(m)
+        folium.raster_layers.ImageOverlay(
+            image=urls["flood1"],
+            bounds=img_bounds,
+            name=f"Inundación {m1_name} (Raster px)",
+            opacity=op,
+            show=False,
+        ).add_to(m)
+    else:
+        folium.raster_layers.ImageOverlay(
+            image=urls["flood1"],
+            bounds=img_bounds,
+            name=f"Inundación {m1_name} (Cian)",
+            opacity=op,
+            show=(res2 is None),
+        ).add_to(m)
+        if flood_gj is not None:
+            folium.GeoJson(
+                flood_gj,
+                name=f"Polígonos interactivos {m1_name} (Top 250)",
+                show=(res2 is None),
+                style_function=lambda _f: {
+                    "color": "#0284C7",
+                    "weight": 0.9,
+                    "fillColor": "#00B4FF",
+                    "fillOpacity": 0.04,
+                },
+                highlight_function=lambda _f: {
+                    "color": "#FACC15",
+                    "weight": 2.6,
+                    "fillColor": "#38BDF8",
+                    "fillOpacity": 0.35,
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["zona", "area_txt", "conf_txt", "coords_txt"],
+                    aliases=["Sector:", "Área:", "Confianza:", "Centroide (Lat, Lon):"],
+                    sticky=True,
+                ),
+                popup=folium.GeoJsonPopup(
+                    fields=["zona", "area_txt", "conf_txt", "coords_txt"],
+                    aliases=["Sector", "Área inundada", "Confianza modelo", "Coordenadas WGS84"],
+                ),
+            ).add_to(m)
 
     folium.raster_layers.ImageOverlay(
         image=urls["proba"],
         bounds=img_bounds,
-        name=f"Probabilidad {m1_name}",
+        name=f"Probabilidad {m1_name} (YlGnBu)",
         opacity=op,
         show=False,
     ).add_to(m)
@@ -558,6 +746,7 @@ def _build_result_map(
     else:
         m.fit_bounds(img_bounds, padding=(24, 24))
 
+    _add_gis_controls(m)
     folium.LayerControl(collapsed=True).add_to(m)
     if enable_curtain:
         _add_vertical_curtain(m)
@@ -764,6 +953,7 @@ def _run_analysis_pipeline(
         median_size=median_size,
         min_area_ha=min_area_ha,
         remove_perm_water=remove_perm_water,
+        proba_map=proba,
     )
     summary = summarize_analysis(
         post,
@@ -867,17 +1057,19 @@ def _format_model_option(m: dict[str, Any]) -> str:
 def _render_help_popover() -> None:
     st.markdown("**Guía rápida de flujo**")
     st.markdown(
-        "1. Usa el **buscador de país/ciudad** sobre el mapa y cambia entre **Satélite / Calles / Relieve / Oscuro**.\n"
+        "1. Usa el **buscador de país/ciudad** sobre el mapa y cambia entre **Satélite / Argenmap / Calles / Relieve / Oscuro**.\n"
         "2. Abre **Datos** para elegir escena (Offline, GeoTIFF o GEE en vivo) y modelo.\n"
-        "3. Usa **Herramientas** para buffers UTM, estilo QGIS (.qml), MapLibre (.json) o reporte (.md).\n"
-        "4. Abre **Asistente IA** para consultar métricas o adjuntar una imagen procesada."
+        "3. Pasa el mouse o haz clic sobre cualquier polígono inundado para ver hectáreas, confianza y coordenadas.\n"
+        "4. Usa **Herramientas** para **GeoPDF (150/300 DPI)**, **Franja de cota baja (Buffer UTM + HAND)**, estilo QGIS (.qml), MapLibre (.json) o reporte (.md).\n"
+        "5. Abre **Asistente IA** para consultar métricas o adjuntar una imagen procesada."
     )
     st.divider()
     st.markdown("**Leyenda de capas**")
     st.markdown(
-        "- **Azul marino:** Agua permanente (JRC + MERIT)\n"
-        "- **Azul cian:** Inundación detectada (nueva)\n"
-        "- **Puntos naranjas:** Top 3 focos críticos\n"
+        "- **Azul marino:** Agua permanente (JRC 30 m + MERIT)\n"
+        "- **Azul cian:** Inundación detectada (polígonos interactivos)\n"
+        "- **Ámbar punteado (opcional):** Franja adyacente de cota baja (Buffer UTM + HAND <= 2 m)\n"
+        "- **Puntos naranjas:** Top 5 focos críticos\n"
         "- **Comparación:** Azul = Consenso | Naranja = Solo M1 | Magenta = Solo M2\n"
         "- **Errores:** Verde = TP | Rojo = FP | Amarillo = FN"
     )
@@ -1124,6 +1316,7 @@ def _render_map_workspace(
                 )
         else:
             st.session_state["last_result_2"] = None
+        st.rerun()
 
     # --- Mode: Live GEE Polygon Drawing ---
     if source_mode == "Polígono en vivo (GEE)":
@@ -1342,6 +1535,7 @@ def _render_map_workspace(
                                 gee_bundle, opt_model_row, median_size, min_area_ha, remove_perm
                             )
                             st.session_state["last_result_2"] = None
+                        st.rerun()
                     else:
                         with st.spinner("Descargando S1 + Slope/HAND + S2 (Cloud Score+) desde GEE..."):
                             gee_bundle = fetch_gee_scene(
@@ -1377,6 +1571,7 @@ def _render_map_workspace(
                                 )
                             else:
                                 st.session_state["last_result_2"] = None
+                        st.rerun()
                 except (ValueError, RuntimeError) as exc:
                     st.error(str(exc))
                 except Exception as exc:  # noqa: BLE001
@@ -1514,8 +1709,11 @@ def _render_map_workspace(
             else "scene"
         )
     )
+    show_lowland_buf = bool(st.session_state.get("map_show_lowland_buffer", False))
+    lowland_buf_m = int(st.session_state.get("tool_buffer_m", 100))
     res_tag = (
-        f"{active_basemap}_{op_pick}_{focus_key}_c{int(curtain_on)}_{sc.scene_id}_{m_row['name']}_{res.get('analysis_id')}"
+        f"{active_basemap}_{op_pick}_{focus_key}_c{int(curtain_on)}_b{int(show_lowland_buf)}_{lowland_buf_m}_"
+        f"{sc.scene_id}_{m_row['name']}_{res.get('analysis_id')}"
     )
     fmap = _build_result_map(
         res,
@@ -1525,15 +1723,19 @@ def _render_map_workspace(
         mask_opacity=mask_opacity,
         focused_hotspot=focused_hotspot,
         enable_curtain=curtain_on,
+        show_lowland_buffer=show_lowland_buf,
+        lowland_buffer_m=lowland_buf_m,
     )
     st_folium(fmap, height=515, width=None, returned_objects=[], key=f"result_map_{res_tag}")
 
     legend_parts = [
         f"**Opacidad:** {op_pick}",
         "**Azul marino:** Agua permanente",
-        "**Azul cian:** Inundación nueva",
+        "**Azul cian:** Inundación interactiva (hover/clic)",
         "**Puntos naranjas:** Top 5 focos",
     ]
+    if show_lowland_buf:
+        legend_parts.append(f"**Ámbar punteado:** Franja cota baja (+{lowland_buf_m} m · HAND <= 2 m)")
     if focused_hotspot is not None:
         legend_parts.append(
             f"**Enfocado:** Foco {focused_hotspot['foco']} ({focused_hotspot['area_ha']} ha)"

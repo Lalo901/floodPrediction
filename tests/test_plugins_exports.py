@@ -588,4 +588,220 @@ def test_s2_mndwi_terrain_detector_and_s2_only_geopdf(tmp_path) -> None:
     assert pdf_bytes.startswith(b"%PDF-") and b"/VP" in pdf_bytes
 
 
+def test_p1_uploaded_geotiff_crs_validation_utm_and_s2_reprojection(monkeypatch) -> None:
+    import numpy as np
+    import rasterio
+    from rasterio.io import MemoryFile
+    from rasterio.transform import from_bounds
+
+    import core.data as core_data
+
+    # 1. GeoTIFF without CRS must be rejected clearly
+    tf_raw = from_bounds(-59.01, -34.18, -58.95, -34.14, 16, 16)
+    with MemoryFile() as mf:
+        with mf.open(
+            driver="GTiff", height=16, width=16, count=2, dtype="float32", crs=None, transform=tf_raw
+        ) as dst:
+            dst.write(np.full((2, 16, 16), -14.0, dtype=np.float32))
+        no_crs_bytes = mf.read()
+    with pytest.raises(ValueError, match="CRS"):
+        core_data.load_uploaded_geotiff(no_crs_bytes, filename="no_crs.tif")
+
+    # 2. S1 in UTM Zone 21S (EPSG:32721, ~20 m/px) + S2 in EPSG:4326 at different shape/res -> auto-aligned!
+    # Approximate UTM 21S box near Zárate, Buenos Aires (~640 m × 640 m -> 32×32 @ 20 m/px)
+    utm_crs = rasterio.crs.CRS.from_epsg(32721)
+    tf_utm = from_bounds(315_000.0, 6_218_000.0, 315_640.0, 6_218_640.0, 32, 32)
+    with MemoryFile() as mf:
+        with mf.open(
+            driver="GTiff", height=32, width=32, count=2, dtype="float32", crs=utm_crs, transform=tf_utm
+        ) as dst:
+            dst.write(np.full((2, 32, 32), -13.5, dtype=np.float32))
+        s1_utm_bytes = mf.read()
+
+    # Build matching S2 6-band GeoTIFF in EPSG:4326 covering slightly wider WGS84 bounds at 24×24
+    wgs_bounds = rasterio.warp.transform_bounds(utm_crs, "EPSG:4326", 314_900.0, 6_217_900.0, 315_740.0, 6_218_740.0)
+    tf_s2 = from_bounds(*wgs_bounds, 24, 24)
+    with MemoryFile() as mf:
+        with mf.open(
+            driver="GTiff", height=24, width=24, count=6, dtype="float32", crs="EPSG:4326", transform=tf_s2
+        ) as dst:
+            dst.write(np.full((6, 24, 24), 1500.0, dtype=np.float32))
+        s2_wgs_bytes = mf.read()
+
+    captured_res: list[float] = []
+
+    def _fake_terrain(prof: dict[str, Any], pixel_res_m: float = 10.0) -> np.ndarray:
+        captured_res.append(pixel_res_m)
+        return np.ones((4, int(prof["height"]), int(prof["width"])), dtype=np.float32)
+
+    monkeypatch.setattr(core_data, "gee_is_configured", lambda: True)
+    monkeypatch.setattr(core_data, "fetch_gee_terrain_for_profile", _fake_terrain)
+
+    bundle = core_data.load_uploaded_geotiff(
+        s1_utm_bytes,
+        filename="zarate_utm_2025-05-15.tif",
+        s2_bytes=s2_wgs_bytes,
+        fetch_terrain_from_gee=True,
+    )
+    assert rasterio.crs.CRS.from_user_input(bundle.profile["crs"]).to_epsg() == 4326
+    assert bundle.s2 is not None
+    assert bundle.s2.shape[1:] == bundle.s1.shape[1:]
+    assert np.any(np.isfinite(bundle.s2))
+    assert captured_res and abs(captured_res[0] - 20.0) < 0.5
+
+    # 3. Non-overlapping S2 must raise a helpful geographic mismatch error
+    tf_far = from_bounds(10.0, 10.0, 10.1, 10.1, 16, 16)
+    with MemoryFile() as mf:
+        with mf.open(
+            driver="GTiff", height=16, width=16, count=6, dtype="float32", crs="EPSG:4326", transform=tf_far
+        ) as dst:
+            dst.write(np.full((6, 16, 16), 1200.0, dtype=np.float32))
+        s2_far_bytes = mf.read()
+    with pytest.raises(ValueError, match="no se superpone"):
+        core_data.load_uploaded_geotiff(s1_utm_bytes, filename="zarate.tif", s2_bytes=s2_far_bytes)
+
+
+def test_p2_polygon_confidence_topographic_lowland_buffer_and_colormaps() -> None:
+    import numpy as np
+    from rasterio.transform import from_bounds
+    from shapely.geometry import shape as shapely_shape
+
+    from app.layers import cmap_css_gradient, cmap_hex_stops, render_preview_composite_data_url
+    from core.exports_gis import build_lowland_buffer_geojson
+    from core.postproc import run_postprocessing
+
+    # 64×64 grid (~1 km × 1 km): flood in center [24:40, 24:40]
+    h, w = 64, 64
+    tf = from_bounds(-59.01, -34.16, -59.00, -34.15, w, h)
+    crs = "EPSG:4326"
+    valid = np.ones((h, w), dtype=bool)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[24:40, 24:40] = 1
+    proba = np.full((h, w), 0.1, dtype=np.float32)
+    proba[24:40, 24:40] = 0.92
+
+    post = run_postprocessing(mask, valid, tf, crs, median_size=1, min_area_ha=0.05, proba_map=proba)
+    assert len(post.flood_gdf) == 1
+    assert post.flood_gdf["conf_pct"].iloc[0] == pytest.approx(92.0, abs=0.5)
+    assert post.flood_gdf["conf_level"].iloc[0] == "Alta"
+    assert "centroid_lat" in post.flood_gdf.columns and "centroid_lon" in post.flood_gdf.columns
+
+    # Terrain: WEST half (cols < 32) is a steep cliff (HAND=18 m, Slope=14°); EAST half (cols >= 32) is flat lowland (HAND=0.5 m, Slope=1°)
+    terrain = np.zeros((4, h, w), dtype=np.float32)
+    terrain[0, :, :32] = 14.0
+    terrain[1, :, :32] = 18.0
+    terrain[0, :, 32:] = 1.0
+    terrain[1, :, 32:] = 0.5
+    profile = {"crs": crs, "transform": tf, "width": w, "height": h}
+
+    buf_bytes, buf_ha, is_topo = build_lowland_buffer_geojson(
+        post.flood_gdf,
+        buffer_m=150.0,
+        terrain=terrain,
+        profile=profile,
+        valid_mask=valid,
+        flood_mask=post.flood_mask,
+        perm_water_mask=post.perm_water_mask,
+    )
+    assert is_topo is True
+    assert buf_ha > 0.0
+    fc = json.loads(buf_bytes.decode("utf-8"))
+    assert len(fc["features"]) == 1
+    geom = shapely_shape(fc["features"][0]["geometry"])
+    # Buffer must NOT climb onto the steep west cliff (lon < -59.0052)
+    assert geom.bounds[0] >= -59.0055
+
+    # Geometric fallback when terrain=None
+    fb_bytes, fb_ha, fb_topo = build_lowland_buffer_geojson(post.flood_gdf, buffer_m=150.0, terrain=None)
+    assert fb_topo is False and fb_ha > buf_ha
+    assert json.loads(fb_bytes.decode("utf-8"))["features"][0]["properties"]["mode"] == "geometric_utm"
+
+    # Scientific matplotlib colormaps & safe preview when s1=None and s2=None
+    assert len(cmap_hex_stops("water_index")) == 5
+    assert cmap_css_gradient("hand").startswith("linear-gradient(90deg,#")
+    uri = render_preview_composite_data_url(None, mask, s2=None)
+    assert uri.startswith("data:image/png;base64,")
+
+
+def test_p3_geopdf_300dpi_exact_scale_bar_graticule_and_lowland_buffer() -> None:
+    import math
+
+    import numpy as np
+    from rasterio.transform import from_bounds
+
+    from core.exports_gis import _compute_scale_bar, build_geopdf_map
+    from core.postproc import run_postprocessing
+
+    # Verify _compute_scale_bar NEVER distorts bar length relative to its printed label
+    for span_deg in (0.03, 0.055, 0.12, 0.35):
+        frac, lbl = _compute_scale_bar(-59.0, -59.0 + span_deg, -34.16, 760)
+        total_m = span_deg * 111_320.0 * math.cos(math.radians(-34.16))
+        val_m = float(lbl.replace(" km", "")) * 1000.0 if "km" in lbl else float(lbl.replace(" m", ""))
+        assert frac == pytest.approx(val_m / total_m, rel=1e-4)
+
+    # Generate 150 DPI vs 300 DPI GeoPDF with optional lowland_buffer enabled
+    h, w = 64, 64
+    bounds = (-59.012, -34.176, -58.957, -34.148)
+    tf = from_bounds(*bounds, w, h)
+    vm = np.ones((h, w), dtype=bool)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[20:42, 20:42] = 1
+    proba = np.where(mask > 0, 0.91, 0.05).astype(np.float32)
+    terrain = np.full((4, h, w), 0.8, dtype=np.float32)
+    post = run_postprocessing(mask, vm, tf, "EPSG:4326", median_size=1, min_area_ha=0.05, proba_map=proba)
+
+    res = {
+        "analysis_id": 201,
+        "scene": SimpleNamespace(
+            scene_id="zarate_p3_test",
+            event_name="Zárate",
+            source="gee",
+            s1=np.full((2, h, w), -13.0, dtype=np.float32),
+            s2=None,
+            terrain=terrain,
+            label=None,
+            s1_date="2025-05-15",
+            s2_date="2025-05-16",
+            bounds_wgs84=bounds,
+            profile={"crs": "EPSG:4326", "transform": tf, "width": w, "height": h},
+            polygon_geojson=None,
+        ),
+        "model_row": {"name": "rf_A", "config": "A"},
+        "valid_mask": vm,
+        "proba": proba,
+        "post": post,
+        "summary": {
+            "aoi_ha": 1500.0,
+            "flooded_ha": float(post.flood_gdf["area_ha"].sum()),
+            "perm_water_ha": 0.0,
+            "flood_polygon_count": len(post.flood_gdf),
+            "flooded_pct_of_valid": 12.0,
+            "confidence": {"high_conf_ha": 100.0, "high_conf_pct": 95.0, "moderate_conf_ha": 5.0},
+            "hotspots": [{"foco": "#1", "area_ha": 105.0, "lat": -34.162, "lon": -58.985}],
+        },
+        "live_metrics": None,
+    }
+    pdf_150 = build_geopdf_map(
+        res,
+        active_layers=["flood_m1", "lowland_buffer", "hotspots"],
+        place_name="Zárate, Buenos Aires, Argentina",
+        include_basemap=False,
+        dpi=150,
+        buffer_m=100,
+    )
+    pdf_300 = build_geopdf_map(
+        res,
+        active_layers=["flood_m1", "lowland_buffer", "hotspots"],
+        place_name="Zárate, Buenos Aires, Argentina",
+        include_basemap=False,
+        dpi=300,
+        buffer_m=100,
+    )
+    for blob in (pdf_150, pdf_300):
+        assert blob.startswith(b"%PDF-")
+        assert b"/VP" in blob and b"/Measure" in blob and b"/GCS" in blob
+    assert len(pdf_300) > len(pdf_150)
+
+
+
 

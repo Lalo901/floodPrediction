@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -20,8 +21,8 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.features import rasterize
-from rasterio.transform import from_bounds
-from rasterio.warp import transform_bounds
+from rasterio.transform import array_bounds, from_bounds
+from rasterio.warp import Resampling, calculate_default_transform, reproject, transform_bounds
 from scipy.ndimage import uniform_filter
 from shapely.geometry import shape
 
@@ -228,8 +229,138 @@ def save_scene_as_demo_stack(scene: SceneBundle, stack_name: str | None = None) 
 
 
 # ---------------------------------------------------------------------------
-# 2. Uploaded GeoTIFF loader
+# 2. CRS / Grid alignment helpers & Uploaded GeoTIFF loader
 # ---------------------------------------------------------------------------
+
+def estimate_pixel_resolution_m(profile: dict[str, Any]) -> float:
+    """Estimate ground pixel size in meters from any geographic or projected rasterio profile."""
+    raw_crs = profile.get("crs")
+    if raw_crs is None:
+        return 10.0
+    crs = rasterio.crs.CRS.from_user_input(raw_crs)
+    t = profile["transform"]
+    rx = math.hypot(float(t.a), float(t.d))
+    ry = math.hypot(float(t.b), float(t.e))
+    if crs.is_geographic:
+        h = int(profile["height"])
+        w = int(profile["width"])
+        _, south, _, north = array_bounds(h, w, t)
+        lat_mid = 0.5 * (float(south) + float(north))
+        res_x_m = rx * 111_320.0 * max(0.10, math.cos(math.radians(lat_mid)))
+        res_y_m = ry * 111_132.0
+        return max(0.1, float(max(res_x_m, res_y_m)))
+    unit_m = float(getattr(crs, "linear_units_factor", ("metre", 1.0))[1] or 1.0)
+    return max(0.1, float(max(rx, ry) * unit_m))
+
+
+def reproject_array_to_grid(
+    src_arr: np.ndarray,
+    src_transform: Any,
+    src_crs: Any,
+    dst_profile: dict[str, Any],
+    *,
+    resampling: Resampling = Resampling.bilinear,
+    src_nodata: float | None = np.nan,
+    dst_nodata: float | None = np.nan,
+) -> np.ndarray:
+    """Reproject a 2D `(H, W)` or 3D `(C, H, W)` raster array onto `dst_profile`'s exact grid.
+
+    Reusable for aligning Sentinel-2, external high-resolution DEMs (e.g. MDE-Ar 5 m / LiDAR),
+    or discrete masks (`Resampling.nearest`) to the active analysis grid.
+    """
+    dst_h = int(dst_profile["height"])
+    dst_w = int(dst_profile["width"])
+    dst_crs = dst_profile["crs"]
+    dst_transform = dst_profile["transform"]
+
+    is_2d = src_arr.ndim == 2
+    src_3d = src_arr[None, ...] if is_2d else src_arr
+    use_float = dst_nodata is None or (isinstance(dst_nodata, float) and math.isnan(dst_nodata))
+    dst_dtype = np.float32 if use_float else src_3d.dtype
+    fill_val = np.nan if use_float else dst_nodata
+    dst_3d = np.full((src_3d.shape[0], dst_h, dst_w), fill_val, dtype=dst_dtype)
+
+    for idx in range(src_3d.shape[0]):
+        reproject(
+            source=src_3d[idx].astype(dst_dtype, copy=False),
+            destination=dst_3d[idx],
+            src_transform=src_transform,
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            resampling=resampling,
+            src_nodata=src_nodata,
+            dst_nodata=dst_nodata,
+        )
+    return dst_3d[0] if is_2d else dst_3d
+
+
+def _is_north_up_wgs84(crs: Any, transform: Any) -> bool:
+    if crs is None:
+        return False
+    rio_crs = rasterio.crs.CRS.from_user_input(crs)
+    if rio_crs.to_epsg() != 4326:
+        return False
+    return (
+        abs(float(transform.b)) < 1e-12
+        and abs(float(transform.d)) < 1e-12
+        and float(transform.a) > 0.0
+        and float(transform.e) < 0.0
+    )
+
+
+def _normalize_raster_to_wgs84(
+    arr: np.ndarray,
+    src_profile: dict[str, Any],
+    *,
+    resampling: Resampling = Resampling.bilinear,
+) -> tuple[np.ndarray, dict[str, Any], tuple[float, float, float, float]]:
+    """Normalize any projected or rotated raster into a north-up `EPSG:4326` grid preserving detail."""
+    src_crs = src_profile.get("crs")
+    if src_crs is None:
+        raise ValueError("El raster no tiene sistema de referencia espacial (CRS).")
+    src_transform = src_profile["transform"]
+    src_h = int(src_profile["height"])
+    src_w = int(src_profile["width"])
+
+    if _is_north_up_wgs84(src_crs, src_transform):
+        west, south, east, north = array_bounds(src_h, src_w, src_transform)
+        out_prof = src_profile.copy()
+        out_prof.update(crs=rasterio.crs.CRS.from_epsg(4326), count=arr.shape[0], dtype="float32", nodata=None)
+        return arr, out_prof, (float(west), float(south), float(east), float(north))
+
+    src_bounds = array_bounds(src_h, src_w, src_transform)
+    dst_crs = rasterio.crs.CRS.from_epsg(4326)
+    dst_transform, dst_w, dst_h = calculate_default_transform(
+        src_crs,
+        dst_crs,
+        src_w,
+        src_h,
+        *src_bounds,
+    )
+    dst_profile = src_profile.copy()
+    dst_profile.update(
+        driver="GTiff",
+        crs=dst_crs,
+        transform=dst_transform,
+        width=int(dst_w),
+        height=int(dst_h),
+        count=int(arr.shape[0]),
+        dtype="float32",
+        nodata=None,
+    )
+    reproj = reproject_array_to_grid(
+        arr,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_profile=dst_profile,
+        resampling=resampling,
+        src_nodata=np.nan,
+        dst_nodata=np.nan,
+    )
+    west, south, east, north = array_bounds(int(dst_h), int(dst_w), dst_transform)
+    return reproj, dst_profile, (float(west), float(south), float(east), float(north))
+
 
 def load_uploaded_geotiff(
     s1_bytes: bytes,
@@ -237,11 +368,20 @@ def load_uploaded_geotiff(
     s2_bytes: bytes | None = None,
     fetch_terrain_from_gee: bool = False,
 ) -> SceneBundle:
-    """Load a user-uploaded 2-band Sentinel-1 GeoTIFF (VV, VH in dB) into a SceneBundle."""
+    """Load a user-uploaded 2-band Sentinel-1 GeoTIFF (VV, VH in dB) into a SceneBundle.
+
+    Validates CRS strictly, normalizes projected/rotated rasters to north-up `EPSG:4326`,
+    reprojects optional Sentinel-2 (`6` or `13` bands) onto the exact `S1` grid via
+    `rasterio.warp.reproject`, and passes true metric `pixel_res_m` to GEE terrain enrichment.
+    """
     with rasterio.MemoryFile(s1_bytes) as mem, mem.open() as src:
+        if src.crs is None:
+            raise ValueError(
+                "El GeoTIFF de Sentinel-1 no contiene sistema de referencia (CRS). "
+                "Exportalo con una proyección válida (p. ej. EPSG:4326 o UTM) antes de subirlo."
+            )
         s1 = src.read().astype(np.float32)
         profile = src.profile.copy()
-        bounds_wgs84 = _bounds_to_wgs84(src.bounds, src.crs)
         nodata_val = src.nodata
         descriptions = tuple((d or "").lower() for d in (src.descriptions or ()))
 
@@ -267,25 +407,67 @@ def load_uploaded_geotiff(
             "Para reabrir un análisis guardado, usá la pestaña 'Historial' → 'Cargar en el Mapa'."
         )
 
-    # Mask numeric nodata and zero-padded rotated borders to NaN
+    # Mask numeric nodata and zero-padded rotated borders to NaN BEFORE any reprojection
     if nodata_val is not None and np.isfinite(nodata_val):
         s1[s1 == float(nodata_val)] = np.nan
     zero_pad = (s1[0] == 0.0) & (s1[1] == 0.0)
     if np.any(zero_pad):
         s1[:, zero_pad] = np.nan
 
+    pixel_res_m = estimate_pixel_resolution_m(profile)
+    s1, profile, bounds_wgs84 = _normalize_raster_to_wgs84(s1, profile, resampling=Resampling.bilinear)
+    valid_s1 = np.isfinite(s1[0]) & np.isfinite(s1[1])
+
     s2 = None
     if s2_bytes is not None:
         with rasterio.MemoryFile(s2_bytes) as mem, mem.open() as src:
-            s2 = src.read().astype(np.float32)
-            if src.nodata is not None and np.isfinite(src.nodata):
-                s2[s2 == float(src.nodata)] = np.nan
+            if src.crs is None:
+                raise ValueError(
+                    "El GeoTIFF de Sentinel-2 no contiene sistema de referencia (CRS). "
+                    "Exportalo con una proyección válida (p. ej. UTM o EPSG:4326) antes de subirlo."
+                )
+            s2_raw = src.read().astype(np.float32)
+            s2_crs = src.crs
+            s2_transform = src.transform
+            s2_nodata = src.nodata
 
-    valid_s1 = np.isfinite(s1[0]) & np.isfinite(s1[1])
+        if s2_raw.shape[0] not in (6, 13):
+            raise ValueError(
+                f"El GeoTIFF de Sentinel-2 debe tener 6 bandas (B2,B3,B4,B8,B11,B12) o 13 bandas L1C; "
+                f"se recibieron {s2_raw.shape[0]}."
+            )
+        if s2_nodata is not None and np.isfinite(s2_nodata):
+            s2_raw[s2_raw == float(s2_nodata)] = np.nan
+
+        same_grid = (
+            s2_crs == profile["crs"]
+            and s2_raw.shape[1:] == (int(profile["height"]), int(profile["width"]))
+            and s2_transform.almost_equals(profile["transform"], precision=1e-6)
+        )
+        if same_grid:
+            s2 = s2_raw
+        else:
+            s2 = reproject_array_to_grid(
+                s2_raw,
+                src_transform=s2_transform,
+                src_crs=s2_crs,
+                dst_profile=profile,
+                resampling=Resampling.bilinear,
+                src_nodata=np.nan,
+                dst_nodata=np.nan,
+            )
+
+        s2_valid = np.all(np.isfinite(s2), axis=0) & (np.sum(s2, axis=0) > 1e-4)
+        if not np.any(s2_valid & valid_s1):
+            raise ValueError(
+                "El GeoTIFF de Sentinel-2 no se superpone geográficamente con Sentinel-1 tras reproyectar "
+                "al mismo CRS. Verifica que ambas imágenes cubran la misma zona."
+            )
+
     terrain = None
     perm_water = None
     if fetch_terrain_from_gee and gee_is_configured():
-        terrain = fetch_gee_terrain_for_profile(profile)
+        terrain = fetch_gee_terrain_for_profile(profile, pixel_res_m=pixel_res_m)
         perm_water = (terrain[3] > 0.5).astype(np.uint8)
         terrain[:, ~valid_s1] = np.nan
 
@@ -444,7 +626,12 @@ def fetch_gee_terrain_for_profile(
     profile: dict[str, Any],
     pixel_res_m: float = 10.0,
 ) -> np.ndarray:
-    """Download `(slope, hand, dem_rel, merit_wat)` aligned to an arbitrary raster profile."""
+    """Download `(slope, hand, dem_rel, perm_wat)` aligned to an arbitrary raster profile.
+
+    Preserves exact train-serving parity for `slope` (GLO-30 per-tile slope) and `hand` (MERIT),
+    while combining JRC Global Surface Water 30 m (`occurrence >= 80%`) with MERIT Hydro `wat`
+    (90 m) in band 4 for crisp permanent water masking in post-processing.
+    """
     import ee
 
     init_gee()
@@ -453,9 +640,11 @@ def fetch_gee_terrain_for_profile(
     slope = dem_col.map(ee.Terrain.slope).mosaic().rename("slope")
     merit = ee.Image("MERIT/Hydro/v1_0_1")
     hand = merit.select("hnd").unmask(0).rename("hand")
-    merit_wat = merit.select("wat").unmask(0).gt(0).rename("merit_wat")
+    merit_wat = merit.select("wat").unmask(0).gt(0)
+    jrc_wat = ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select("occurrence").unmask(0).gte(80)
+    perm_wat = jrc_wat.Or(merit_wat).rename("merit_wat")
 
-    terrain_img = ee.Image.cat([slope, hand, dem, merit_wat]).toFloat()
+    terrain_img = ee.Image.cat([slope, hand, dem, perm_wat]).toFloat()
     raw = _ee_compute_pixels(terrain_img, profile)
     arr = raw.copy()
     arr[2] = _compute_dem_rel(raw[2], pixel_res_m=pixel_res_m)
@@ -621,22 +810,32 @@ def fetch_gee_scene(
             if ts_ms
             else None
         )
-        s2_img = ee.Image(feat["id"])
-        cs_col = (
-            ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
-            .filterBounds(ee_geom)
-            .filterDate(s2_date, (datetime.strptime(s2_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d"))
-        )
-        cs_img = cs_col.select("cs_cdf").mosaic().unmask(1.0).rename("cs_cdf")
-        s2_and_cs = ee.Image.cat([s2_img.select(S2_SIX_BANDS), cs_img]).toFloat()
-        s2_raw = _ee_compute_pixels(s2_and_cs, profile)
-        s2 = s2_raw[:6]
-        cs_cdf = s2_raw[6]
+        if s2_date is not None:
+            s2_next_day = (datetime.strptime(s2_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+            # Mosaic all MGRS tiles from the chosen date so polygons straddling tile borders stay complete
+            s2_day_col = (
+                ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
+                .filterBounds(ee_geom)
+                .filterDate(s2_date, s2_next_day)
+                .sort("CLOUDY_PIXEL_PERCENTAGE")
+            )
+            s2_img = s2_day_col.select(S2_SIX_BANDS).mosaic().toFloat()
+            cs_col = (
+                ee.ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
+                .filterBounds(ee_geom)
+                .filterDate(s2_date, s2_next_day)
+            )
+            cs_img = cs_col.select("cs_cdf").mosaic().unmask(1.0).rename("cs_cdf")
+            s2_and_cs = ee.Image.cat([s2_img, cs_img]).toFloat()
+            s2_raw = _ee_compute_pixels(s2_and_cs, profile)
+            s2 = s2_raw[:6]
+            cs_cdf = s2_raw[6]
 
-        cloudy = cs_cdf < CLOUD_SCORE_THRESHOLD
-        poly_px = max(int(inside_poly.sum()), 1)
-        cloud_pct = round(100.0 * float((cloudy & inside_poly).sum()) / poly_px, 1)
-        s2[:, cloudy | (~inside_poly)] = np.nan
+            s2_has_data = np.all(np.isfinite(s2), axis=0) & (np.sum(s2, axis=0) > 1e-4)
+            cloudy = (cs_cdf < CLOUD_SCORE_THRESHOLD) | (~s2_has_data)
+            poly_px = max(int(inside_poly.sum()), 1)
+            cloud_pct = round(100.0 * float((cloudy & inside_poly).sum()) / poly_px, 1)
+            s2[:, cloudy | (~inside_poly)] = np.nan
 
     return SceneBundle(
         scene_id=f"gee_{s1_date[:10]}",
@@ -782,7 +981,8 @@ def fetch_gee_s2_only_scene(
     s2 = s2_raw[:6]
     cs_cdf = s2_raw[6]
 
-    cloudy = cs_cdf < CLOUD_SCORE_THRESHOLD
+    s2_has_data = np.all(np.isfinite(s2), axis=0) & (np.sum(s2, axis=0) > 1e-4)
+    cloudy = (cs_cdf < CLOUD_SCORE_THRESHOLD) | (~s2_has_data)
     poly_px = max(int(inside_poly.sum()), 1)
     cloud_pct = round(100.0 * float((cloudy & inside_poly).sum()) / poly_px, 1)
     s2[:, cloudy | (~inside_poly)] = np.nan

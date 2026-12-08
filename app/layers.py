@@ -11,13 +11,53 @@ from __future__ import annotations
 
 import base64
 import io
+from functools import lru_cache
 
+import matplotlib
 import numpy as np
 from PIL import Image
 
 PERM_WATER_RGB = (15, 61, 145)      # #0F3D91 Deep navy
 FLOOD_WATER_RGB = (0, 180, 255)     # #00B4FF Electric cyan-blue
 MODEL2_WATER_RGB = (168, 85, 247)   # #A855F7 Purple (secondary model overlay)
+LOWLAND_BUFFER_RGB = (245, 158, 11)  # #F59E0B Amber (topographic lowland buffer)
+
+# Single source of truth for scientific matplotlib colormaps shared by Web UI, Referencias & GeoPDF
+LAYER_CMAP_SPECS: dict[str, tuple[str, float, float]] = {
+    "water_index": ("BrBG", 0.0, 1.0),       # Brown (dry) -> off-white (0) -> teal-blue (water)
+    "hand": ("terrain", 0.0, 0.82),          # Blue (0 m drainage) -> green -> earth tan (>=25 m)
+    "slope": ("RdYlGn_r", 0.0, 1.0),         # Green (0° flat) -> yellow -> crimson (>=20° steep)
+    "proba": ("YlGnBu", 0.30, 0.96),         # Aqua (P=0.25) -> cobalt -> deep navy (P>=0.80)
+}
+
+
+@lru_cache(maxsize=16)
+def _get_cmap_lut(layer_key: str) -> np.ndarray:
+    """Build and cache a 256×3 uint8 RGB lookup table from `matplotlib.colormaps`."""
+    cmap_name, lo, hi = LAYER_CMAP_SPECS[layer_key]
+    cmap = matplotlib.colormaps[cmap_name]
+    samples = np.linspace(lo, hi, 256, dtype=np.float64)
+    rgba = cmap(samples)
+    return np.clip(np.round(rgba[:, :3] * 255.0), 0, 255).astype(np.uint8)
+
+
+def cmap_hex_stops(layer_key: str, n_stops: int = 5) -> list[str]:
+    """Return hex color stops matching the exact scientific colormap used by `layer_key`."""
+    lut = _get_cmap_lut(layer_key)
+    idxs = np.linspace(0, 255, max(2, int(n_stops))).round().astype(int)
+    return [f"#{int(lut[i, 0]):02X}{int(lut[i, 1]):02X}{int(lut[i, 2]):02X}" for i in idxs]
+
+
+def cmap_css_gradient(layer_key: str, n_stops: int = 6) -> str:
+    """Return a CSS `linear-gradient(90deg, ...)` string synced 1:1 with the rendered raster."""
+    return f"linear-gradient(90deg,{','.join(cmap_hex_stops(layer_key, n_stops=n_stops))})"
+
+
+def _apply_cmap_lut(norm_0_1: np.ndarray, layer_key: str) -> np.ndarray:
+    """Map normalized `[0, 1]` array to `(H, W, 3)` uint8 RGB via cached matplotlib LUT."""
+    lut = _get_cmap_lut(layer_key)
+    idx = np.clip(np.rint(norm_0_1 * 255.0), 0, 255).astype(np.int32)
+    return lut[idx]
 
 
 def _stretch_channel(arr: np.ndarray, p_low: float = 2.0, p_high: float = 98.0) -> np.ndarray:
@@ -83,26 +123,17 @@ def render_water_index_rgba(
     index: str = "mndwi",
     valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Render NDWI or MNDWI on a diverging dry-brown -> white -> water-blue ramp."""
+    """Render NDWI or MNDWI using ColorBrewer `BrBG` (dry brown -> white -> teal-blue water)."""
     b3, b8, b11 = _extract_s2_b3_b8_b11(s2)
     second = b11 if index.lower() == "mndwi" else b8
     valid = np.isfinite(b3) & np.isfinite(second) & ((b3 + second) > 1e-4)
     if valid_mask is not None:
         valid = valid & valid_mask
     idx = np.where(valid, (b3 - second) / (b3 + second + 1e-6), 0.0)
-    # Map [-0.5, +0.5] -> [0, 1]
     t = np.clip((idx + 0.5) / 1.0, 0.0, 1.0)
-
-    # Diverging ramp: t=0 brown (140,81,10) -> t=0.5 off-white (245,245,245) -> t=1 deep blue (0,102,220)
-    low = t < 0.5
-    f_lo = np.clip(t * 2.0, 0.0, 1.0)
-    f_hi = np.clip((t - 0.5) * 2.0, 0.0, 1.0)
-
-    r = np.where(low, 140 + (245 - 140) * f_lo, 245 + (0 - 245) * f_hi).astype(np.uint8)
-    g = np.where(low, 81 + (245 - 81) * f_lo, 245 + (102 - 245) * f_hi).astype(np.uint8)
-    b = np.where(low, 10 + (245 - 10) * f_lo, 245 + (220 - 245) * f_hi).astype(np.uint8)
+    rgb = _apply_cmap_lut(t, "water_index")
     a = np.where(valid, 215, 0).astype(np.uint8)
-    return np.stack([r, g, b, a], axis=-1)
+    return np.concatenate([rgb, a[..., None]], axis=-1)
 
 
 def render_hand_rgba(
@@ -110,17 +141,15 @@ def render_hand_rgba(
     max_m: float = 25.0,
     valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Render HAND (m) from blue (0 m, low drainage) to tan/brown (>= max_m)."""
+    """Render HAND (m) using `matplotlib` `terrain` colormap (blue 0 m drainage -> green -> earth >= max_m)."""
     hand = terrain[1]
     valid = np.isfinite(hand)
     if valid_mask is not None:
         valid = valid & valid_mask
     norm = np.clip(np.where(valid, hand, 0.0) / max_m, 0.0, 1.0)
-    r = (np.clip(norm * 1.6, 0, 1) * 210 + 20).astype(np.uint8)
-    g = (np.clip(1.0 - np.abs(norm - 0.45) * 1.6, 0, 1) * 190 + 40).astype(np.uint8)
-    b = (np.clip(1.0 - norm * 1.5, 0, 1) * 220 + 20).astype(np.uint8)
-    a = np.where(valid, 190, 0).astype(np.uint8)
-    return np.stack([r, g, b, a], axis=-1)
+    rgb = _apply_cmap_lut(norm, "hand")
+    a = np.where(valid, 195, 0).astype(np.uint8)
+    return np.concatenate([rgb, a[..., None]], axis=-1)
 
 
 def render_low_hand_rgba(
@@ -128,7 +157,7 @@ def render_low_hand_rgba(
     threshold_m: float = 2.0,
     valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Highlight topographically low terrain (`HAND < threshold_m`) as static context."""
+    """Highlight topographically low terrain (`HAND <= threshold_m`) as static context."""
     hand = terrain[1]
     low_zone = np.isfinite(hand) & (hand <= threshold_m)
     if valid_mask is not None:
@@ -141,17 +170,15 @@ def render_slope_rgba(
     max_deg: float = 20.0,
     valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Render terrain slope (deg): green/flat -> yellow -> dark red/steep."""
+    """Render terrain slope (deg) using `RdYlGn_r`: green/flat -> yellow -> dark red/steep."""
     slope = terrain[0]
     valid = np.isfinite(slope)
     if valid_mask is not None:
         valid = valid & valid_mask
     norm = np.clip(np.where(valid, slope, 0.0) / max_deg, 0.0, 1.0)
-    r = np.clip(norm * 2.0 * 220 + 30, 0, 255).astype(np.uint8)
-    g = np.clip((1.0 - np.maximum(norm - 0.4, 0.0) * 1.5) * 200, 0, 255).astype(np.uint8)
-    b = np.clip((1.0 - norm) * 90, 0, 255).astype(np.uint8)
-    a = np.where(valid, 180, 0).astype(np.uint8)
-    return np.stack([r, g, b, a], axis=-1)
+    rgb = _apply_cmap_lut(norm, "slope")
+    a = np.where(valid, 185, 0).astype(np.uint8)
+    return np.concatenate([rgb, a[..., None]], axis=-1)
 
 
 def render_probability_rgba(
@@ -159,20 +186,16 @@ def render_probability_rgba(
     valid_mask: np.ndarray,
     min_prob: float = 0.25,
 ) -> np.ndarray:
-    """Continuous model confidence heatmap (cyan -> deep blue -> indigo for P >= 0.80)."""
+    """Continuous model confidence heatmap using `YlGnBu` (aqua P=0.25 -> cobalt -> deep navy P>=0.80)."""
     h, w = proba.shape
     out = np.zeros((h, w, 4), dtype=np.uint8)
     show = valid_mask & np.isfinite(proba) & (proba >= min_prob)
     if not np.any(show):
         return out
-    t = np.clip((proba - min_prob) / max(1.0 - min_prob, 1e-6), 0.0, 1.0)
-    r = (180 * (1.0 - t) + 15 * t).astype(np.uint8)
-    g = (235 * (1.0 - t) + 76 * t).astype(np.uint8)
-    b = (255 * (1.0 - t * 0.15)).astype(np.uint8)
-    a = (90 + 145 * t).astype(np.uint8)
-    out[show, 0] = r[show]
-    out[show, 1] = g[show]
-    out[show, 2] = b[show]
+    t = np.clip((np.where(show, proba, min_prob) - min_prob) / max(1.0 - min_prob, 1e-6), 0.0, 1.0)
+    rgb = _apply_cmap_lut(t, "proba")
+    a = (100 + 140 * t).astype(np.uint8)
+    out[show, :3] = rgb[show]
     out[show, 3] = a[show]
     return out
 
@@ -238,8 +261,22 @@ def render_comparison_rgba(
     return out
 
 
+def _safe_base_rgb(
+    s1: np.ndarray | None,
+    s2: np.ndarray | None,
+    fallback_shape: tuple[int, int],
+) -> np.ndarray:
+    """Build a safe RGB backdrop for AI thumbnails even when `s1` is None or all-NaN (S2-only / History)."""
+    if s2 is not None and np.any(np.isfinite(s2)):
+        return render_s2_rgb_rgba(s2)[:, :, :3]
+    if s1 is not None and np.any(np.isfinite(s1)):
+        return render_s1_rgba(s1)[:, :, :3]
+    h, w = fallback_shape
+    return np.full((h, w, 3), (30, 41, 59), dtype=np.uint8)
+
+
 def render_preview_composite_data_url(
-    s1: np.ndarray,
+    s1: np.ndarray | None,
     flood_mask: np.ndarray,
     *,
     s2: np.ndarray | None = None,
@@ -247,8 +284,7 @@ def render_preview_composite_data_url(
     max_side: int = 512,
 ) -> str:
     """Create a lightweight RGB+mask PNG data URI (<=512px) for LLM vision — never raw rasters."""
-    base = render_s2_rgb_rgba(s2) if s2 is not None else render_s1_rgba(s1)
-    comp = base[:, :, :3].astype(np.float32)
+    comp = _safe_base_rgb(s1, s2, flood_mask.shape).astype(np.float32)
 
     if perm_water_mask is not None:
         pm = perm_water_mask > 0
@@ -292,8 +328,7 @@ def render_layer_preview_bytes_and_url(
 ) -> tuple[bytes, str]:
     """Render a chosen processed layer as compact PNG bytes + data URI (<=512px) for AI vision."""
     sc = res["scene"]
-    base_rgba = render_s2_rgb_rgba(sc.s2) if sc.s2 is not None else render_s1_rgba(sc.s1)
-    comp = base_rgba[:, :, :3].copy()
+    comp = _safe_base_rgb(sc.s1, sc.s2, res["post"].flood_mask.shape).copy()
 
     if layer_key == "model1":
         if res["post"].perm_water_mask is not None:

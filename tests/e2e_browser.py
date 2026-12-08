@@ -82,22 +82,58 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         assert abs(widths["Complementos"] - widths["Ayuda"]) <= 8.0, f"Popover width mismatch: {widths}"
         print("   PASS: Complementos and Ayuda popovers share identical width.")
 
-        # 3) Test Offline detection + Referencias legend + GeoPDF generation + AI Assistant dock
+        # 3) Test Offline detection + P2 GIS controls + Referencias legend + P3 GeoPDF + AI Assistant dock
         page.get_by_role("button", name="Ejecutar Detección").click()
         _wait_idle(page, timeout_ms=30_000)
         page.get_by_text("Inundación (ha)").first.wait_for(timeout=20_000)
-        print("3) PASS: Offline detection completed and KPIs rendered.")
+
+        # Verify P2 GIS controls (MousePosition, Fullscreen) and interactive GeoJson flood paths inside Folium iframe
+        page.wait_for_timeout(1200)
+        gis_controls_ok = False
+        for frame in page.frames:
+            mp = frame.locator(".leaflet-control-mouseposition")
+            fs = frame.locator(".leaflet-control-zoom-fullscreen")
+            paths = frame.locator(".leaflet-overlay-pane path.leaflet-interactive")
+            if mp.count() > 0 and fs.count() > 0 and paths.count() > 0:
+                gis_controls_ok = True
+                break
+        assert gis_controls_ok, "Expected MousePosition, Fullscreen, and interactive GeoJson flood polygons in map iframe!"
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_p2_interactive_map.png"))
+        print("3) PASS: Offline detection, MousePosition, Fullscreen, and interactive GeoJson polygons verified.")
+
+        # Open Herramientas popover -> verify Franja adyacente de cota baja toggle & enable it on map
+        page.get_by_role("button", name="Herramientas", exact=True).click()
+        tools_body = page.locator('[data-testid="stPopoverBody"]').first
+        tools_body.wait_for(state="visible", timeout=5_000)
+        tools_body.get_by_text("Franja adyacente de cota baja").wait_for(timeout=5_000)
+        tools_body.get_by_text("Mostrar franja en el mapa (capa opcional)").click()
+        _wait_idle(page, timeout_ms=20_000)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(800)
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_p2_lowland_buffer_active.png"))
+        # Turn optional lowland buffer back off so subsequent tests see clean default map
+        page.get_by_role("button", name="Herramientas", exact=True).click()
+        tools_body = page.locator('[data-testid="stPopoverBody"]').first
+        tools_body.wait_for(state="visible", timeout=5_000)
+        tools_body.get_by_text("Mostrar franja en el mapa (capa opcional)").click()
+        _wait_idle(page, timeout_ms=20_000)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        print("3a) PASS: Optional topographic Franja cota baja (Buffer UTM + HAND) toggled cleanly on map.")
 
         # Open Referencias visual color & symbol legend popover
         page.get_by_role("button", name="Referencias", exact=True).click()
         ref_body = page.locator('[data-testid="stPopoverBody"]').first
         ref_body.wait_for(state="visible", timeout=5_000)
         ref_body.get_by_text("CLASIFICACIÓN Y FOCOS").wait_for(timeout=5_000)
+        ref_body.get_by_text("Franja cota baja").wait_for(timeout=5_000)
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / "e2e_referencias_open.png"))
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
-        print("3b) PASS: Referencias popover rendered with cartographic symbols and color ramps.")
+        print("3b) PASS: Referencias popover rendered with matplotlib ramps and Franja cota baja legend.")
 
         # Verify Argenmap (IGN Argentina) basemap selector exists
         page.get_by_text("Argenmap", exact=True).first.wait_for(state="visible", timeout=5_000)
@@ -133,16 +169,17 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         _wait_idle(page)
         print("3c) PASS: Argenmap IGN basemap & interactive vertical Cortina slider verified.")
 
-        # Open GeoPDF popover -> generate ISO 32000 GeoPDF -> verify download button appears
+        # Open GeoPDF popover -> verify 150/300 DPI picker -> generate ISO 32000 GeoPDF -> verify download button
         page.get_by_role("button", name="GeoPDF", exact=True).click()
         pdf_body = page.locator('[data-testid="stPopoverBody"]').first
         pdf_body.wait_for(state="visible", timeout=5_000)
+        pdf_body.get_by_text("300 DPI (Impresión)").wait_for(timeout=5_000)
         pdf_body.get_by_role("button", name="Generar GeoPDF para impresión").click()
         _wait_idle(page, timeout_ms=25_000)
         page.get_by_role("button", name="Descargar GeoPDF (.pdf)").first.wait_for(state="visible", timeout=15_000)
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
-        print("3d) PASS: GeoPDF generated on demand and Descargar GeoPDF (.pdf) ready.")
+        print("3d) PASS: GeoPDF (150/300 DPI) generated on demand and Descargar GeoPDF (.pdf) ready.")
 
         page.get_by_role("button", name="Asistente IA", exact=True).click()
         _wait_idle(page)

@@ -58,3 +58,7 @@ Thumbs.db
 .vscode/
 .idea/
 .agents/
+
+# Notas y auditorías privadas locales
+InfoCritica.md
+

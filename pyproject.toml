@@ -22,6 +22,7 @@ dependencies = [
     "pyproj>=3.6",
     "scikit-image>=0.24",
     "pillow>=10.4",
+    "matplotlib>=3.9",
     # ML & ONNX CPU inference
     "scikit-learn>=1.5",
     "lightgbm>=4.5",
@@ -38,7 +39,6 @@ dependencies = [
 train = [
     "optuna>=4.0",
     "xgboost>=2.1",
-    "matplotlib>=3.9",
     "tqdm>=4.66",
 ]
 gee = [

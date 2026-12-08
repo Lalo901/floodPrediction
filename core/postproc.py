@@ -74,6 +74,7 @@ def run_postprocessing(
     median_size: int = 3,
     min_area_ha: float = 0.1,
     remove_perm_water: bool = True,
+    proba_map: np.ndarray | None = None,
 ) -> PostprocResult:
     """Apply standardized post-processing to any model's binary prediction mask."""
     clean = ((binary_mask > 0) & valid_mask).astype(np.uint8)
@@ -91,16 +92,34 @@ def run_postprocessing(
     flood_gdf = _vectorize_binary_mask(flood_candidate, transform, crs, min_area_ha=min_area_ha)
     perm_gdf = _vectorize_binary_mask(perm_u8, transform, crs, min_area_ha=0.05)
 
-    # Re-rasterize filtered polygons so raster and vector outputs are 100% consistent
+    # Re-rasterize filtered polygons so raster and vector outputs match 1:1,
+    # and simultaneously extract per-polygon confidence & UTM centroids for interactive GIS inspection.
     if len(flood_gdf) > 0:
         flood_reproj = flood_gdf.to_crs(crs) if crs is not None else flood_gdf
-        flood_filtered = rasterize(
-            [(geom, 1) for geom in flood_reproj.geometry],
+        label_ids = rasterize(
+            [(geom, idx + 1) for idx, geom in enumerate(flood_reproj.geometry)],
             out_shape=clean.shape,
             transform=transform,
             fill=0,
-            dtype="uint8",
+            dtype="int32",
         )
+        flood_filtered = (label_ids > 0).astype(np.uint8)
+
+        utm_crs = flood_gdf.estimate_utm_crs()
+        centroids_wgs = flood_gdf.to_crs(utm_crs).geometry.centroid.to_crs("EPSG:4326")
+        flood_gdf["centroid_lat"] = [round(float(pt.y), 5) for pt in centroids_wgs]
+        flood_gdf["centroid_lon"] = [round(float(pt.x), 5) for pt in centroids_wgs]
+
+        if proba_map is not None and proba_map.shape == clean.shape:
+            n_polys = len(flood_gdf)
+            flat_ids = label_ids.ravel()
+            valid_p = np.where(np.isfinite(proba_map), proba_map, 0.0).astype(np.float64).ravel()
+            counts = np.bincount(flat_ids, minlength=n_polys + 1)[1:]
+            sums = np.bincount(flat_ids, weights=valid_p, minlength=n_polys + 1)[1:]
+            means = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+            conf_pcts = [round(float(np.clip(m * 100.0, 0.0, 100.0)), 1) for m in means]
+            flood_gdf["conf_pct"] = conf_pcts
+            flood_gdf["conf_level"] = ["Alta" if c >= 80.0 else "Moderada" for c in conf_pcts]
     else:
         flood_filtered = np.zeros_like(clean, dtype=np.uint8)
 
