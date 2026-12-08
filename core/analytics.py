@@ -179,24 +179,24 @@ def compute_scene_reliability_badge(
                 "level": "warning",
                 "title": f"Advertencia: Sentinel-2 óptico con nubosidad elevada ({cloud_pct:.1f}% · override activo)",
                 "detail": (
-                    "Detección óptica independiente (MNDWI/NDWI + HAND/Slope). "
+                    "Escena óptica independiente (Sentinel-2 + Terreno). "
                     "Los píxeles cubiertos por nubes quedan enmascarados sin detección óptica."
                 ),
             }
         if cloud_pct is None or cloud_pct <= 15.0:
             return {
                 "level": "high",
-                "title": "Alta confiabilidad óptica (Sentinel-2 despejado: MNDWI + Terreno)",
+                "title": "Alta confiabilidad óptica (Sentinel-2 despejado + Terreno)",
                 "detail": (
                     "Escena óptica independiente de 10 m con baja nubosidad, "
-                    "filtrada físicamente con HAND y Pendiente."
+                    "procesada con modelo supervisado Sentinel-2 + HAND/Pendiente."
                 ),
             }
         return {
             "level": "medium",
-            "title": f"Modo óptico Sentinel-2 ({cloud_pct:.1f}% nubes · MNDWI + Terreno)",
+            "title": f"Modo óptico Sentinel-2 ({cloud_pct:.1f}% nubes · S2 + Terreno)",
             "detail": (
-                "Detección por índices espectrales de agua (MNDWI/NDWI) y terreno; "
+                "Detección supervisada sobre bandas Sentinel-2 + terreno; "
                 "los sectores bajo nube quedan enmascarados."
             ),
         }

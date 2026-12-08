@@ -1265,7 +1265,7 @@ def _render_map_workspace(
             scene_opts: dict[str, dict[str, Any]] = {}
             for s in scenes_found:
                 if s.get("sensor") == "S2":
-                    lbl = f"{s['date']} · S2 Óptico ({s.get('cloud_pct_tile', 0.0):.0f}% nubes tile · MNDWI+Terreno)"
+                    lbl = f"{s['date']} · S2 Óptico ({s.get('cloud_pct_tile', 0.0):.0f}% nubes tile · S2+Terreno)"
                 else:
                     lbl = f"{s['date']} · S1 SAR ({s['orbit']}) + S2 ±3d"
                 scene_opts[lbl] = s
@@ -1277,12 +1277,14 @@ def _render_map_workspace(
                     m for m in models if m["config"] == "S2_only" and m["name"] != OPTICAL_MODEL_NAME
                 ]
                 s2_models.sort(key=lambda m: float(m.get("test_iou") or 0.0), reverse=True)
-                s2_models.append(ensure_optical_model_registered(DEFAULT_DB_PATH))
+                if not s2_models:
+                    # Emergency fallback only if trained S2_only artifacts are missing
+                    s2_models.append(ensure_optical_model_registered(DEFAULT_DB_PATH))
                 s2_opt_map = {
                     (
-                        f"{m['name']} (Físico · Bolivia 0.705)"
+                        f"{m['name']} (Fallback físico · Bolivia 0.705)"
                         if m["name"] == OPTICAL_MODEL_NAME
-                        else f"{m['name']} (S2+Terreno · Test {m['test_iou']:.3f})"
+                        else f"{m['name']} (S2+Terreno · Test {m['test_iou']:.3f} · Bol {m['bolivia_iou']:.3f})"
                     ): m
                     for m in s2_models
                 }
@@ -1855,7 +1857,8 @@ def main() -> None:
     # ---------------- Main Workspace Views ----------------
     if active_view == "Modelos":
         st.subheader("Modelos Entrenados y Registrados en SQLite (`data/flood.db`)")
-        df_m = pd.DataFrame(models)[
+        trained_models = [m for m in models if m["name"] != OPTICAL_MODEL_NAME]
+        df_m = pd.DataFrame(trained_models)[
             [
                 "name",
                 "family",
@@ -1872,8 +1875,9 @@ def main() -> None:
         ]
         st.dataframe(df_m, width="stretch", hide_index=True)
         st.caption(
-            "Referencia baseline oficial S1 Otsu (ignorando -1): "
-            "Valid IoU = 0.5056 | Test IoU = 0.5458 | Bolivia IoU = 0.6972."
+            "Baselines físicos de referencia (ignorando -1): "
+            "S1 Otsu (Valid 0.5056 | Test 0.5458 | Bolivia 0.6972) · "
+            "S2 MNDWI+Terreno (Bolivia 0.7050)."
         )
         return
 

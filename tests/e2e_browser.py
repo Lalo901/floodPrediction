@@ -199,6 +199,13 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         page.get_by_role("button", name="Cargar en el Mapa").first.wait_for(timeout=10_000)
         print("6) PASS: Historial view and Cargar en el Mapa button verified.")
 
+        # 6) Check Modelos view: trained models registered and s2_mndwi_terrain hidden from UI
+        page.get_by_text("Modelos", exact=True).first.click()
+        _wait_idle(page)
+        page.get_by_text("Modelos Entrenados y Registrados en SQLite").first.wait_for(timeout=10_000)
+        assert page.get_by_text("s2_mndwi_terrain").count() == 0, "s2_mndwi_terrain fallback must stay hidden in UI!"
+        print("7) PASS: Modelos view verified and s2_mndwi_terrain cleanly hidden from UI.")
+
         browser.close()
 
     assert not page_errors, f"Uncaught JS page errors: {page_errors}"
