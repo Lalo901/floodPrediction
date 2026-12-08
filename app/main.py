@@ -108,7 +108,8 @@ BASEMAP_SPECS: dict[str, dict[str, Any]] = {
         "tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
         "attr": "Esri World Imagery",
         "label": "Satélite (Esri)",
-        "max_zoom": 18,
+        "max_zoom": 19,
+        "max_native_zoom": 17,
     },
     "Argenmap": {
         "tiles": (
@@ -119,26 +120,30 @@ BASEMAP_SPECS: dict[str, dict[str, Any]] = {
         ),
         "attr": "Instituto Geográfico Nacional (IGN Argentina) — Argenmap",
         "label": "Argenmap (IGN)",
-        "max_zoom": 18,
+        "max_zoom": 19,
+        "max_native_zoom": 17,
     },
     "Calles": {
         "tiles": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
         "attr": "© OpenStreetMap contributors",
         "label": "Calles (OSM)",
         "max_zoom": 19,
+        "max_native_zoom": 19,
     },
     "Relieve": {
-        "tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}",
-        "attr": "Esri, National Geographic, Garmin, HERE, UNEP-WCMC, USGS, NASA, ESA, METI, NRCAN, GEBCO, NOAA, increment P Corp.",
-        "label": "Relieve (Esri NatGeo)",
-        "max_zoom": 16,
+        "tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+        "attr": "Esri World Topographic Map (HERE, Garmin, FAO, NOAA, USGS)",
+        "label": "Relieve (Esri Topo)",
+        "max_zoom": 19,
+        "max_native_zoom": 17,
     },
     "Oscuro": {
         "tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
         "reference_tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
         "attr": "Esri Dark Gray Canvas",
         "label": "Oscuro (Esri Dark)",
-        "max_zoom": 16,
+        "max_zoom": 19,
+        "max_native_zoom": 16,
     },
 }
 
@@ -184,14 +189,16 @@ _LAYER_CONTROL_CSS = """
     border-top: 1px solid #374151 !important;
     margin: 4px 0 !important;
 }
-.leaflet-control-mouseposition {
-    background: rgba(15, 23, 42, 0.88) !important;
+.leaflet-container .leaflet-control-mouseposition {
+    margin: 0 0 6px 10px !important;
+    background: rgba(15, 23, 42, 0.90) !important;
     color: #F1F5F9 !important;
     border: 1px solid #334155 !important;
     border-radius: 4px !important;
-    padding: 2px 8px !important;
+    padding: 3px 9px !important;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
     font-size: 11px !important;
+    white-space: nowrap !important;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35) !important;
 }
 </style>
@@ -285,11 +292,14 @@ def _list_recent_analyses(limit: int = 20) -> list[dict[str, Any]]:
 def _add_basemap_layers(m: folium.Map, active_basemap: str = "Satélite") -> None:
     """Attach the active basemap (switched via toolbar) and inject compact scrollable LayerControl CSS."""
     active = BASEMAP_SPECS.get(active_basemap, BASEMAP_SPECS["Satélite"])
+    max_z = int(active.get("max_zoom", 19))
+    max_native_z = int(active.get("max_native_zoom", max_z))
     folium.TileLayer(
         tiles=active["tiles"],
         attr=active["attr"],
         name=active["label"],
-        max_zoom=int(active.get("max_zoom", 18)),
+        max_zoom=max_z,
+        max_native_zoom=max_native_z,
         overlay=False,
         control=False,
         show=True,
@@ -299,7 +309,8 @@ def _add_basemap_layers(m: folium.Map, active_basemap: str = "Satélite") -> Non
             tiles=active["reference_tiles"],
             attr=active["attr"],
             name=f"{active['label']} Labels",
-            max_zoom=int(active.get("max_zoom", 16)),
+            max_zoom=max_z,
+            max_native_zoom=max_native_z,
             overlay=True,
             control=False,
             show=True,
