@@ -106,9 +106,9 @@ def run_postprocessing(
         flood_filtered = (label_ids > 0).astype(np.uint8)
 
         utm_crs = flood_gdf.estimate_utm_crs()
-        centroids_wgs = flood_gdf.to_crs(utm_crs).geometry.centroid.to_crs("EPSG:4326")
-        flood_gdf["centroid_lat"] = [round(float(pt.y), 5) for pt in centroids_wgs]
-        flood_gdf["centroid_lon"] = [round(float(pt.x), 5) for pt in centroids_wgs]
+        interior_pts_wgs = flood_gdf.to_crs(utm_crs).geometry.representative_point().to_crs("EPSG:4326")
+        flood_gdf["centroid_lat"] = [round(float(pt.y), 5) for pt in interior_pts_wgs]
+        flood_gdf["centroid_lon"] = [round(float(pt.x), 5) for pt in interior_pts_wgs]
 
         if proba_map is not None and proba_map.shape == clean.shape:
             n_polys = len(flood_gdf)

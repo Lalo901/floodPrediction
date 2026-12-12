@@ -803,5 +803,122 @@ def test_p3_geopdf_300dpi_exact_scale_bar_graticule_and_lowland_buffer() -> None
     assert len(pdf_300) > len(pdf_150)
 
 
+def test_geopdf_audit_fixes_representative_point_utm_and_demo_validation_block() -> None:
+    import inspect
+
+    import numpy as np
+    from rasterio.transform import from_bounds
+    from shapely.geometry import Point, Polygon
+
+    from core.analytics import (
+        compute_scene_reliability_badge,
+        extract_top_hotspots,
+        summarize_analysis,
+    )
+    from core.exports_gis import build_geopdf_map
+    from core.postproc import run_postprocessing
+
+    # 1. C-shaped concave polygon: centroid lies OUTSIDE, representative_point() MUST lie strictly INSIDE
+    c_poly = Polygon(
+        [
+            (-65.24, -14.25),
+            (-65.21, -14.25),
+            (-65.21, -14.244),
+            (-65.232, -14.244),
+            (-65.232, -14.226),
+            (-65.21, -14.226),
+            (-65.21, -14.22),
+            (-65.24, -14.22),
+            (-65.24, -14.25),
+        ]
+    )
+    assert not c_poly.contains(c_poly.centroid)
+    gdf_c = gpd.GeoDataFrame({"area_ha": [120.0]}, geometry=[c_poly], crs="EPSG:4326")
+    hs = extract_top_hotspots(gdf_c, top_n=5)
+    assert len(hs) == 1
+    assert c_poly.contains(Point(hs[0]["lon"], hs[0]["lat"]))
+
+    # 2. Neutral reliability badges (no promotional "Alta confiabilidad" / "Máxima precisión")
+    for cfg in ("B", "S2_only", "A"):
+        b = compute_scene_reliability_badge(cfg, cloud_pct=2.0, lag_days=0)
+        combined = f"{b['title']} {b['detail']}".lower()
+        assert "máxima precisión" not in combined
+        assert "alta confiabilidad" not in combined
+
+    # 3. Partial-swath valid_area_ha + UTM 20S metadata + default 300 DPI GeoPDF (demo vs non-demo)
+    assert inspect.signature(build_geopdf_map).parameters["dpi"].default == 300
+
+    h, w = 48, 48
+    bounds = (-65.266, -14.258, -65.219, -14.212)
+    tf = from_bounds(*bounds, w, h)
+    vm = np.zeros((h, w), dtype=bool)
+    vm[:, w // 2 :] = True  # exactly 50% valid swath coverage (partial footprint)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[10:34, w // 2 + 4 : w - 4] = 1
+    proba = np.where(mask > 0, 0.92, 0.08).astype(np.float32)
+    post = run_postprocessing(mask, vm, tf, "EPSG:4326", median_size=1, min_area_ha=0.05, proba_map=proba)
+    summary = summarize_analysis(post, valid_mask=vm, bounds=bounds, crs="EPSG:4326", proba_map=proba)
+
+    assert summary["utm_crs"] == "EPSG:32720"
+    assert summary["utm_zone"] == "UTM 20S"
+    assert summary["valid_pixel_pct"] == pytest.approx(50.0, abs=0.5)
+    assert summary["valid_area_ha"] == pytest.approx(summary["bbox_ha"] * 0.5, rel=0.02)
+    assert summary["flooded_pct_of_valid"] == pytest.approx(
+        100.0 * summary["flooded_ha"] / summary["valid_area_ha"], abs=0.2
+    )
+
+    live_m = {
+        "iou": 0.8879,
+        "precision": 0.9493,
+        "recall": 0.9321,
+        "f1": 0.9406,
+        "tp": 32900,
+        "fp": 1756,
+        "fn": 2398,
+        "tn": 50959,
+        "valid_pixels": 88013,
+    }
+    res_demo = {
+        "analysis_id": 301,
+        "scene": SimpleNamespace(
+            scene_id="Bolivia_103757",
+            event_name="Bolivia",
+            source="offline",
+            s1=np.full((2, h, w), -14.0, dtype=np.float32),
+            s2=None,
+            terrain=None,
+            label=mask.astype(np.int16),
+            s1_date="2018-02-15",
+            s2_date="2018-02-15",
+            bounds_wgs84=bounds,
+            profile={"crs": "EPSG:4326", "transform": tf, "width": w, "height": h},
+            polygon_geojson=None,
+        ),
+        "model_row": {"name": "rf_B", "config": "B", "threshold": 0.70, "bolivia_iou": 0.8338, "bolivia_f1": 0.9094},
+        "valid_mask": vm,
+        "proba": proba,
+        "post": post,
+        "summary": summary,
+        "live_metrics": live_m,
+    }
+    pdf_demo = build_geopdf_map(
+        res_demo,
+        active_layers=["flood_m1", "error_map", "hotspots"],
+        place_name="Trinidad, Beni, Bolivia",
+        include_basemap=False,
+        dpi=150,
+    )
+    pdf_real = build_geopdf_map(
+        dict(res_demo, live_metrics=None),
+        active_layers=["flood_m1", "hotspots"],
+        place_name="Trinidad, Beni, Bolivia",
+        include_basemap=False,
+        dpi=150,
+    )
+    for blob in (pdf_demo, pdf_real):
+        assert blob.startswith(b"%PDF-") and b"/VP" in blob and b"/GCS" in blob
+    assert pdf_demo != pdf_real
+
+
 
 

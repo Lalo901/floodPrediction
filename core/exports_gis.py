@@ -267,15 +267,16 @@ def build_executive_report_md(
             ]
         )
 
+    valid_area_ha = summary.get("valid_area_ha", summary["aoi_ha"])
     lines.extend(
         [
-            "## Indicadores Clave (CRS Métrico UTM)",
-            f"- **Área inundada detectada (nueva):** {summary['flooded_ha']:,.2f} ha ({summary['flooded_pct_of_valid']:.2f}% del área válida)",
-            f"- **Alta confianza (P >= 0.80):** {conf['high_conf_ha']:,.2f} ha ({conf['high_conf_pct']:.1f}%)",
-            f"- **Confianza moderada:** {conf['moderate_conf_ha']:,.2f} ha",
-            f"- **Agua permanente descontada (JRC + MERIT):** {summary['perm_water_ha']:,.2f} ha",
-            f"- **Polígonos / Focos detectados:** {summary['flood_polygon_count']:,} (mayor: {summary['largest_polygon_ha']:,.2f} ha)",
-            f"- **Área total de interés (AOI):** {summary['aoi_ha']:,.2f} ha",
+            f"## Indicadores Clave (CRS Métrico {summary.get('utm_crs', 'UTM')})",
+            f"- **Agua detectada (no permanente):** {summary['flooded_ha']:,.2f} ha ({summary['flooded_pct_of_valid']:.2f}% del área válida observada)",
+            f"- **Prob. del modelo >= 0.80:** {conf['high_conf_ha']:,.2f} ha ({conf['high_conf_pct']:.1f}%)",
+            f"- **Prob. del modelo < 0.80 (moderada):** {conf['moderate_conf_ha']:,.2f} ha",
+            f"- **Agua permanente descontada (JRC 30 m + MERIT 90 m):** {summary['perm_water_ha']:,.2f} ha",
+            f"- **Cuerpos de agua detectados:** {summary['flood_polygon_count']:,} (mayor: {summary['largest_polygon_ha']:,.2f} ha)",
+            f"- **Área válida observada:** {valid_area_ha:,.2f} ha (Bbox / AOI total: {summary['aoi_ha']:,.2f} ha)",
             "",
         ]
     )
@@ -283,8 +284,8 @@ def build_executive_report_md(
     if live_m:
         lines.extend(
             [
-                "## Evaluación contra Ground Truth (LabelHand, ignorando -1)",
-                f"- **Flood IoU:** `{live_m['iou']:.4f}` | **F1:** `{live_m['f1']:.4f}` | **Precision:** `{live_m['precision']:.4f}` | **Recall:** `{live_m['recall']:.4f}`",
+                "## Validación contra Etiqueta Manual (LabelHand, ignorando -1)",
+                f"- **IoU de este chip:** `{live_m['iou']:.4f}` | **F1:** `{live_m['f1']:.4f}` | **Precisión:** `{live_m['precision']:.4f}` | **Recall:** `{live_m['recall']:.4f}`",
                 "",
             ]
         )
@@ -297,7 +298,7 @@ def build_executive_report_md(
             [
                 "## Comparación con Modelo Secundario (M2)",
                 f"- **Modelo 2:** `{m2_row['name']}` (Config `{m2_row['config']}`)",
-                f"- **Área inundada M2:** {sum2['flooded_ha']:,.2f} ha (Delta M2 - M1: `{delta_ha:+.2f} ha`)",
+                f"- **Agua detectada M2:** {sum2['flooded_ha']:,.2f} ha (Delta M2 - M1: `{delta_ha:+.2f} ha`)",
                 "",
             ]
         )
@@ -306,8 +307,8 @@ def build_executive_report_md(
     if hotspots:
         lines.extend(
             [
-                "## Top 5 Focos Críticos (Priorización en Terreno)",
-                "| Foco | Área (ha) | Latitud | Longitud | Ubicación |",
+                "## 5 Mayores Cuerpos de Agua (punto interior representativo)",
+                "| # | Área (ha) | Latitud | Longitud | Ubicación |",
                 "|---|---:|---:|---:|---|",
             ]
         )
@@ -759,6 +760,89 @@ def _render_geopdf_header_png(
     plt.close(fig)
 
 
+def _load_model_bolivia_reference(model_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Load Bolivia OOD (15 chips) reference metrics for the active model from `data/metrics_<name>.json`
+    with clean fallback to SQLite `model_row` fields (`bolivia_iou`, `bolivia_f1`)."""
+    from contextlib import suppress
+
+    from core.db import PROJECT_ROOT
+
+    m_name = str(model_row.get("name") or "").strip()
+    if m_name:
+        metrics_json = PROJECT_ROOT / "data" / f"metrics_{m_name}.json"
+        if metrics_json.is_file():
+            with suppress(OSError, ValueError, json.JSONDecodeError):
+                raw = json.loads(metrics_json.read_text(encoding="utf-8"))
+                bol = raw.get("bolivia")
+                if isinstance(bol, dict) and bol.get("iou") is not None:
+                    return bol
+    if model_row.get("bolivia_iou") is not None:
+        return {
+            "iou": float(model_row["bolivia_iou"]),
+            "f1": float(model_row["bolivia_f1"]) if model_row.get("bolivia_f1") is not None else None,
+            "precision": None,
+            "recall": None,
+            "tp": None,
+            "fp": None,
+            "fn": None,
+            "tn": None,
+        }
+    return None
+
+
+def _fmt_int_es(val: float | None) -> str:
+    if val is None:
+        return "N/D"
+    return f"{round(val):,}".replace(",", ".")
+
+
+def _fmt_num_es(val: float | None, dec: int = 3) -> str:
+    if val is None:
+        return "N/D"
+    return f"{float(val):.{dec}f}".replace(".", ",")
+
+
+def _fmt_es(val: float | None, dec: int = 1) -> str:
+    if val is None:
+        return "N/D"
+    return f"{float(val):,.{dec}f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _render_nodata_badge(width_px: int, height_px: int, dpi: int) -> Any:
+    """Render a small crisp translucent 'Sin datos' label badge for partial-swath footprints."""
+    import io
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib import patches
+    from PIL import Image
+
+    fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi, facecolor="none")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+    ax.add_patch(
+        patches.FancyBboxPatch(
+            (0.05, 0.14),
+            0.90,
+            0.72,
+            boxstyle="round,pad=0.03,rounding_size=0.14",
+            facecolor=(1.0, 1.0, 1.0, 0.84),
+            edgecolor="#475569",
+            linewidth=0.9,
+        )
+    )
+    ax.text(0.50, 0.50, "Sin datos", color="#1E293B", fontsize=7.0, fontweight="bold", ha="center", va="center")
+    buf = io.BytesIO()
+    fig.savefig(buf, format="PNG", dpi=dpi, transparent=True)
+    plt.close(fig)
+    buf.seek(0)
+    return Image.open(buf).convert("RGBA").resize((width_px, height_px), Image.Resampling.LANCZOS)
+
+
 def _render_geopdf_footer_png(
     out_path: Any,
     *,
@@ -769,7 +853,10 @@ def _render_geopdf_footer_png(
     frame_bounds_wgs84: tuple[float, float, float, float],
     has_basemap: bool,
     opacity_pct: int,
-    dpi: int = 150,
+    dpi: int = 300,
+    utm_crs: str = "UTM",
+    utm_zone: str = "",
+    pixel_res_m: float = 10.0,
 ) -> None:
     import matplotlib
 
@@ -785,24 +872,29 @@ def _render_geopdf_footer_png(
 
     ax.add_patch(patches.Rectangle((0.001, 0.02), 0.998, 0.96, fill=False, edgecolor="#CBD5E1", lw=0.9))
 
-    rw, rs, re_, rn = roi_bounds_wgs84
+    _ = roi_bounds_wgs84
     fw, fs, fe, fn = frame_bounds_wgs84
+    utm_txt = f"{utm_crs} ({utm_zone})" if utm_zone else utm_crs
     ax.text(
-        0.02,
-        0.68,
-        f"CRS: EPSG:4326  |  ROI: [{rs:.3f}, {rw:.3f}] a [{rn:.3f}, {re_:.3f}]",
+        0.018,
+        0.70,
+        f"Mapa: EPSG:4326  |  Áreas: {utm_txt}  |  Resolución: ~{pixel_res_m:.0f} m/px",
         color="#0F172A",
-        fontsize=6.9,
+        fontsize=6.2,
         fontweight="bold",
         va="center",
     )
-    base_lbl = "Base satelital: Esri World Imagery" if has_basemap else "Base cartográfica neutra (sin conexión)"
+    base_lbl = (
+        "Base: Esri World Imagery (contexto; fecha ≠ evento)"
+        if has_basemap
+        else "Base cartográfica neutra (sin conexión)"
+    )
     ax.text(
-        0.02,
+        0.018,
         0.27,
         f"{base_lbl}  |  Opacidad: {opacity_pct}%  |  {dpi} DPI",
         color="#475569",
-        fontsize=6.6,
+        fontsize=5.8,
         va="center",
     )
 
@@ -810,13 +902,13 @@ def _render_geopdf_footer_png(
     lat_mid = 0.5 * (fs + fn)
     bar_frac_map, bar_lbl = _compute_scale_bar(fw, fe, lat_mid, map_width_px)
     bar_frac_footer = bar_frac_map * (float(map_width_px) / max(float(width_px), 1.0))
-    x1 = 0.975
-    x0 = max(0.68, x1 - bar_frac_footer)
+    x1 = 0.978
+    x0 = max(0.76, x1 - bar_frac_footer)
     xm = 0.5 * (x0 + x1)
-    ax.add_patch(patches.Rectangle((x0, 0.26), xm - x0, 0.20, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
-    ax.add_patch(patches.Rectangle((xm, 0.26), x1 - xm, 0.20, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
-    ax.text(x0, 0.70, "0", color="#0F172A", fontsize=6.7, ha="left", va="center")
-    ax.text(x1, 0.70, bar_lbl, color="#0F172A", fontsize=6.7, fontweight="bold", ha="right", va="center")
+    ax.add_patch(patches.Rectangle((x0, 0.23), xm - x0, 0.21, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
+    ax.add_patch(patches.Rectangle((xm, 0.23), x1 - xm, 0.21, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
+    ax.text(x0, 0.69, "0", color="#0F172A", fontsize=6.2, ha="left", va="center")
+    ax.text(x1, 0.69, bar_lbl, color="#0F172A", fontsize=6.2, fontweight="bold", ha="right", va="center")
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
     plt.close(fig)
@@ -829,8 +921,10 @@ def _render_geopdf_legend_png(
     height_px: int,
     legend_entries: list[dict[str, Any]],
     res: dict[str, Any],
-    dpi: int = 150,
+    dpi: int = 300,
     extra_kpis: list[str] | None = None,
+    is_partial_footprint: bool = False,
+    pixel_res_m: float = 10.0,
 ) -> None:
     import matplotlib
 
@@ -848,51 +942,74 @@ def _render_geopdf_legend_png(
 
     ax.add_patch(patches.Rectangle((0.002, 0.002), 0.996, 0.996, fill=False, edgecolor="#CBD5E1", lw=1.0))
 
-    ax.text(0.06, 0.962, "REFERENCIAS", color="#0F172A", fontsize=9.2, fontweight="bold", va="top")
-    ax.plot([0.06, 0.94], [0.928, 0.928], color="#CBD5E1", lw=0.9)
+    ax.text(0.055, 0.974, "REFERENCIAS", color="#0F172A", fontsize=8.8, fontweight="bold", va="top")
+    ax.plot([0.055, 0.945], [0.946, 0.946], color="#CBD5E1", lw=0.9)
 
+    sc = res["scene"]
     summary = res["summary"]
     conf = summary["confidence"]
     live_m = res.get("live_metrics")
+    bol_ref = _load_model_bolivia_reference(res["model_row"]) if live_m is not None else None
+
+    valid_area_ha = float(summary.get("valid_area_ha", summary["aoi_ha"]))
+    bbox_ha = float(summary.get("bbox_ha", summary["aoi_ha"]))
+    valid_pct = float(summary.get("valid_pixel_pct", 100.0))
+    utm_zone = summary.get("utm_zone") or summary.get("utm_crs") or "UTM"
+
     kpi_lines = [
-        f"Inundación nueva: {summary['flooded_ha']:,.1f} ha ({summary['flooded_pct_of_valid']:.1f}%)",
-        f"Alta confianza (P>=0.8): {conf['high_conf_ha']:,.1f} ha",
-        f"Agua permanente: {summary['perm_water_ha']:,.1f} ha",
-        f"Polígonos / Focos: {summary['flood_polygon_count']:,}",
-        f"AOI total: {summary['aoi_ha']:,.1f} ha",
+        f"Agua detectada (no perm.): {_fmt_es(summary['flooded_ha'])} ha ({_fmt_es(summary['flooded_pct_of_valid'])}% área válida)",
+        f"Prob. del modelo ≥ 0,8: {_fmt_es(conf['high_conf_ha'])} ha ({_fmt_es(conf['high_conf_pct'])}%)",
+        f"Agua permanente descontada: {_fmt_es(summary['perm_water_ha'])} ha",
+        f"Cuerpos de agua (MMU ≥ 0,10 ha): {_fmt_int_es(summary['flood_polygon_count'])}",
     ]
+    if is_partial_footprint:
+        kpi_lines.append(
+            f"Área válida observada: {_fmt_es(valid_area_ha)} ha ({_fmt_es(valid_pct)}% de {_fmt_es(bbox_ha)} ha)"
+        )
+    else:
+        kpi_lines.append(f"Área analizada: {_fmt_es(valid_area_ha)} ha")
     if extra_kpis:
         kpi_lines.extend(extra_kpis)
-    if live_m is not None:
-        kpi_lines.append(f"Flood IoU (LabelHand): {live_m['iou']:.4f}")
 
-    kpi_block_h = 0.115 + 0.032 * len(kpi_lines)
-    y_kpi = min(0.37, max(0.28, kpi_block_h))
-    avail_leg_h = max(0.32, 0.892 - (y_kpi + 0.035))
+    # Reserve exact vertical layout zones so REFERENCIAS, RESUMEN, VALIDACIÓN (demo), and NOTAS never collide
+    has_demo_val = live_m is not None
+    y_note_top = 0.088
+    if has_demo_val:
+        val_block_h = 0.282
+        y_val_top = y_note_top + val_block_h
+        kpi_block_h = 0.042 + 0.0285 * len(kpi_lines)
+        y_kpi_top = min(0.66, y_val_top + kpi_block_h + 0.016)
+    else:
+        y_val_top = y_note_top
+        kpi_block_h = 0.050 + 0.032 * len(kpi_lines)
+        y_kpi_top = min(0.42, max(0.30, y_note_top + kpi_block_h + 0.018))
 
-    y = 0.892
-    step = min(0.055, avail_leg_h / max(len(legend_entries), 1))
-    lbl_fs = 7.2 if len(legend_entries) <= 9 else 6.6
+    avail_leg_h = max(0.22, 0.924 - (y_kpi_top + 0.022))
+    y = 0.918
+    step = min(0.043 if has_demo_val else 0.050, avail_leg_h / max(len(legend_entries), 1))
+    lbl_fs = 6.6 if (has_demo_val or len(legend_entries) > 8) else 7.0
+
     for item in legend_entries:
         kind = item["kind"]
         label = item["label"]
         if kind == "box":
             rect = patches.Rectangle(
-                (0.06, y - 0.016),
-                0.10,
-                0.023,
+                (0.055, y - 0.013),
+                0.092,
+                0.020,
                 facecolor=item["color"],
                 edgecolor=item.get("edge", "#475569"),
                 linewidth=item.get("lw", 0.9),
                 linestyle=item.get("ls", "-"),
+                hatch=item.get("hatch"),
             )
             ax.add_patch(rect)
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs, va="center")
+            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "circle":
-            diam_x = 0.034
+            diam_x = 0.030
             diam_y = diam_x * (width_px / max(height_px, 1))
             circ = patches.Ellipse(
-                (0.11, y - 0.004),
+                (0.101, y - 0.003),
                 width=diam_x,
                 height=diam_y,
                 facecolor=item["color"],
@@ -900,35 +1017,136 @@ def _render_geopdf_legend_png(
                 linewidth=0.9,
             )
             ax.add_patch(circ)
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs, va="center")
+            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "gradient":
             cmap = LinearSegmentedColormap.from_list("r", item["colors"])
             grad = np.linspace(0, 1, 64).reshape(1, -1)
-            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.06, 0.16, y - 0.016, y + 0.007], zorder=3)
+            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.055, 0.147, y - 0.013, y + 0.007], zorder=3)
             ax.add_patch(
-                patches.Rectangle((0.06, y - 0.016), 0.10, 0.023, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
+                patches.Rectangle((0.055, y - 0.013), 0.092, 0.020, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
             )
-            ax.text(0.19, y - 0.004, label, color="#1E293B", fontsize=lbl_fs - 0.1, va="center")
+            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs - 0.1, va="center")
         y -= step
 
-    # Operational KPI summary block at bottom of sidebar
-    ax.plot([0.06, 0.94], [y_kpi + 0.014, y_kpi + 0.014], color="#CBD5E1", lw=0.9)
-    ax.text(0.06, y_kpi - 0.004, "RESUMEN OPERATIVO (UTM)", color="#0369A1", fontsize=8.0, fontweight="bold", va="top")
+    # --- Operational KPI summary block ---
+    ax.plot([0.055, 0.945], [y_kpi_top + 0.010, y_kpi_top + 0.010], color="#CBD5E1", lw=0.9)
+    ax.text(
+        0.055,
+        y_kpi_top - 0.003,
+        f"RESUMEN MÉTRICO ({utm_zone})",
+        color="#0369A1",
+        fontsize=7.5,
+        fontweight="bold",
+        va="top",
+    )
 
-    yk = y_kpi - 0.036
-    kpi_step = min(0.033, (yk - 0.072) / max(len(kpi_lines), 1))
+    yk = y_kpi_top - 0.029
+    kpi_bottom = (y_val_top + 0.014) if has_demo_val else (y_note_top + 0.010)
+    kpi_step = min(0.0285, max(0.021, (yk - kpi_bottom) / max(len(kpi_lines), 1)))
+    kpi_fs = 6.45 if has_demo_val else 6.80
     for line in kpi_lines:
-        ax.text(0.06, yk, line, color="#334155", fontsize=6.9, va="top")
+        ax.text(0.055, yk, line, color="#334155", fontsize=kpi_fs, va="top")
         yk -= kpi_step
 
-    ax.text(
-        0.06,
-        0.022,
-        "Nota: detecta agua superficial presente en la\nfecha satelital; no predice riesgo futuro.",
-        color="#64748B",
-        fontsize=6.2,
-        va="bottom",
-    )
+    # --- Compact Validation block (ONLY in demo mode when ground-truth `live_metrics` exists) ---
+    if has_demo_val:
+        ax.plot([0.055, 0.945], [y_val_top + 0.006, y_val_top + 0.006], color="#CBD5E1", lw=0.9)
+        ax.text(
+            0.055,
+            y_val_top - 0.005,
+            "VALIDACIÓN (MODO DEMOSTRACIÓN)",
+            color="#0369A1",
+            fontsize=7.4,
+            fontweight="bold",
+            va="top",
+        )
+
+        # Table header bar
+        y_hdr = y_val_top - 0.030
+        ax.add_patch(
+            patches.Rectangle((0.055, y_hdr - 0.021), 0.890, 0.023, facecolor="#E2E8F0", edgecolor="#CBD5E1", lw=0.6)
+        )
+        chip_col_lbl = f"Este chip ({sc.scene_id[:15]})"
+        ax.text(0.068, y_hdr - 0.010, "Métrica", color="#0F172A", fontsize=6.0, fontweight="bold", va="center")
+        ax.text(0.635, y_hdr - 0.010, chip_col_lbl, color="#0F172A", fontsize=5.85, fontweight="bold", ha="right", va="center")
+        ax.text(0.935, y_hdr - 0.010, "Bolivia (15 chips)", color="#0F172A", fontsize=5.85, fontweight="bold", ha="right", va="center")
+
+        rows = [
+            ("IoU agua", _fmt_num_es(live_m.get("iou")), _fmt_num_es(bol_ref.get("iou") if bol_ref else None)),
+            ("Precisión", _fmt_num_es(live_m.get("precision")), _fmt_num_es(bol_ref.get("precision") if bol_ref else None)),
+            ("Recall", _fmt_num_es(live_m.get("recall")), _fmt_num_es(bol_ref.get("recall") if bol_ref else None)),
+            ("F1", _fmt_num_es(live_m.get("f1")), _fmt_num_es(bol_ref.get("f1") if bol_ref else None)),
+        ]
+        yt = y_hdr - 0.034
+        row_h = 0.0215
+        for idx, (m_lbl, v_chip, v_bol) in enumerate(rows):
+            if idx % 2 == 1:
+                ax.add_patch(patches.Rectangle((0.055, yt - 0.0105), 0.890, row_h, facecolor="#F1F5F9", edgecolor="none"))
+            fw_row = "bold" if m_lbl in ("IoU agua", "Recall") else "normal"
+            ax.text(0.068, yt, m_lbl, color="#1E293B", fontsize=6.05, fontweight=fw_row, va="center")
+            ax.text(0.635, yt, v_chip, color="#0F172A", fontsize=6.05, fontweight=fw_row, ha="right", va="center")
+            ax.text(0.935, yt, v_bol, color="#334155", fontsize=6.05, fontweight=fw_row, ha="right", va="center")
+            yt -= row_h
+
+        # Compact confusion counts (TP / FP / FN / TN)
+        chip_cm = (
+            f"TP/FP/FN/TN chip: {_fmt_int_es(live_m.get('tp'))} / {_fmt_int_es(live_m.get('fp'))} / "
+            f"{_fmt_int_es(live_m.get('fn'))} / {_fmt_int_es(live_m.get('tn'))}"
+        )
+        ax.text(0.055, yt - 0.004, chip_cm, color="#334155", fontsize=5.6, va="top")
+        yt -= 0.020
+        if bol_ref and bol_ref.get("tp") is not None:
+            bol_cm = (
+                f"Bolivia (15 chips): {_fmt_int_es(bol_ref.get('tp'))} / {_fmt_int_es(bol_ref.get('fp'))} / "
+                f"{_fmt_int_es(bol_ref.get('fn'))} / {_fmt_int_es(bol_ref.get('tn'))}"
+            )
+            ax.text(0.055, yt - 0.002, bol_cm, color="#475569", fontsize=5.6, va="top")
+            yt -= 0.022
+
+        # Explicit 2-line validation footnotes (no matplotlib wrap=True collision!)
+        ref_px = live_m.get("valid_pixels")
+        mapped_px = summary.get("valid_pixels") or int(np.count_nonzero(res["valid_mask"]))
+        note_ref = (
+            f"Contra etiqueta manual (LabelHand), ~{pixel_res_m:.0f} m/px.\n"
+            f"{_fmt_int_es(ref_px)} px con referencia de {_fmt_int_es(mapped_px)} mapeados."
+        )
+        rec_v = float(live_m.get("recall") or 0.0)
+        prec_v = float(live_m.get("precision") or 0.0)
+        if rec_v < prec_v:
+            note_bias = (
+                "Recall < Precisión: tiende a omitir agua (p. ej. bajo\n"
+                "vegetación); sin detección ≠ zona segura."
+            )
+        else:
+            note_bias = (
+                "Evaluación sobre píxeles válidos (ignorando -1);\n"
+                "sin agua detectada ≠ zona segura."
+            )
+        ax.text(0.055, yt - 0.004, note_ref, color="#475569", fontsize=5.45, va="top", linespacing=1.28)
+        ax.text(0.055, yt - 0.044, note_bias, color="#92400E", fontsize=5.45, fontweight="bold", va="top", linespacing=1.28)
+
+    # --- Source-aware methodological limits footer (Point #8) ---
+    ax.plot([0.055, 0.945], [y_note_top - 0.006, y_note_top - 0.006], color="#E2E8F0", lw=0.7)
+    src_kind = getattr(sc, "source", "offline")
+    if src_kind in ("gee", "gee_s2"):
+        lim_txt = (
+            "Nubes S2 filtradas con Cloud Score+ (S1 radar penetra nubes).\n"
+            "Agua perm.: JRC 30 m + MERIT 90 m (res. gruesa en cauces finos).\n"
+            "Detecta agua superficial observada; no predice riesgo futuro."
+        )
+    elif src_kind == "offline":
+        lim_txt = (
+            "Nubes/NoData excluidas como -1 en Sen1Floods11 (offline).\n"
+            "Agua perm.: MERIT 90 m (res. gruesa en arroyos) + JRC 30 m.\n"
+            "Detecta agua superficial observada; no predice riesgo futuro."
+        )
+    else:
+        lim_txt = (
+            "Agua perm.: JRC 30 m + MERIT 90 m (res. gruesa si GEE activo).\n"
+            "Detecta agua superficial observada en la fecha satelital;\n"
+            "no predice riesgo ni susceptibilidad futura."
+        )
+    ax.text(0.055, 0.014, lim_txt, color="#64748B", fontsize=5.5, va="bottom", linespacing=1.28)
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
     plt.close(fig)
@@ -944,14 +1162,14 @@ def build_geopdf_map(
     custom_title: str | None = None,
     include_basemap: bool = True,
     show_roi_outline: bool = True,
-    dpi: int = 150,
+    dpi: int = 300,
     buffer_m: int | None = None,
 ) -> bytes:
-    """Export a print-ready ISO 32000 Georeferenced GeoPDF (`.pdf`) at 150 or 300 DPI containing:
-    - Surrounding Esri World Imagery satellite context outside the ROI (optional)
-    - Clipped active ROI overlays, optional topographic lowland buffer, and dashed ROI boundary
-    - Internal cartographic North rose inside the map frame and 4-edge Lat/Lon graticule collar
-    - Dynamic location title, readable model subtitle, exact graphic scale bar, and light `REFERENCIAS` panel."""
+    """Export a print-ready ISO 32000 Georeferenced GeoPDF (`.pdf`) at 300 DPI (default) or 150 DPI:
+    - Surrounding Esri World Imagery context (flagged as reference date != event)
+    - Partial-swath 'Sin datos' shading + 'Huella de datos válidos' boundary when coverage < 95%
+    - Internal cartographic North rose, 4-edge Lat/Lon graticule collar, exact scale bar & dynamic UTM metadata
+    - Compact validation table (IoU, Precision, Recall, F1, TP/FP/FN/TN) strictly in demo mode (`live_metrics != None`)."""
     import math
     import tempfile
     from pathlib import Path
@@ -979,12 +1197,26 @@ def build_geopdf_map(
         render_slope_rgba,
         render_water_index_rgba,
     )
+    from core.analytics import _estimate_utm_info
+    from core.data import estimate_pixel_resolution_m
 
     sc = res["scene"]
     valid_mask = res["valid_mask"]
+    summary = res["summary"]
     op = max(0.30, min(float(mask_opacity), 1.0))
     dpi_val = 300 if int(dpi) >= 250 else 150
     scale = dpi_val / 150.0
+
+    # Estimate dynamic UTM CRS & ground resolution
+    utm_crs = summary.get("utm_crs")
+    utm_zone = summary.get("utm_zone")
+    if not utm_crs:
+        utm_crs, utm_zone = _estimate_utm_info(sc.bounds_wgs84, "EPSG:4326", getattr(sc, "polygon_geojson", None))
+    sc_profile = getattr(sc, "profile", None)
+    pixel_res_m = estimate_pixel_resolution_m(sc_profile) if isinstance(sc_profile, dict) and sc_profile.get("crs") else 10.0
+
+    valid_pct = float(summary.get("valid_pixel_pct", 100.0 * float(np.mean(valid_mask))))
+    is_partial_footprint = getattr(sc, "polygon_geojson", None) is None and valid_pct < 95.0
 
     # Expand map frame around ROI (~26% padding per side) so surrounding satellite context is visible
     rw, rs, re_, rn = sc.bounds_wgs84
@@ -1020,7 +1252,7 @@ def build_geopdf_map(
     else:
         map_rgb = np.full((out_h, out_w, 3), (226, 232, 240), dtype=np.uint8)
 
-    # Exact ROI pixel box inside expanded map frame
+    # Exact chip/ROI pixel box inside expanded map frame
     roi_x0 = max(0, round((rw - fw) / (fe - fw) * out_w))
     roi_x1 = min(out_w, round((re_ - fw) / (fe - fw) * out_w))
     roi_y0 = max(0, round((fn - rn) / (fn - fs) * out_h))
@@ -1037,9 +1269,39 @@ def build_geopdf_map(
 
     legend_entries: list[dict[str, Any]] = []
     extra_kpis: list[str] = []
+
+    # 1b. If chip has partial swath coverage (e.g. Bolivia_103757), subtly shade & hatch the `~valid_mask` zone inside chip bbox
+    nodata_center_px: tuple[int, int] | None = None
+    if is_partial_footprint:
+        nodata_small = (~valid_mask.astype(bool)).astype(np.uint8) * 255
+        nodata_roi = (
+            np.asarray(Image.fromarray(nodata_small, mode="L").resize((roi_w, roi_h), Image.Resampling.NEAREST)) > 127
+        )
+        if np.any(nodata_roi):
+            yy, xx = np.indices((roi_h, roi_w))
+            stripe_period = max(8, round(10 * scale))
+            stripe_w = max(1, round(1.5 * scale))
+            stripe = ((xx + yy) % stripe_period) < stripe_w
+            nd_rgba = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
+            nd_rgba[nodata_roi] = (148, 163, 184, 72)
+            nd_rgba[nodata_roi & stripe] = (241, 245, 249, 118)
+            sub = map_rgb[roi_y0:roi_y1, roi_x0:roi_x1]
+            map_rgb[roi_y0:roi_y1, roi_x0:roi_x1] = _alpha_composite_rgb(sub, nd_rgba, 1.0)
+            ys_nd, xs_nd = np.nonzero(nodata_roi)
+            nodata_center_px = (roi_x0 + int(np.median(xs_nd)), roi_y0 + int(np.median(ys_nd)))
+
     if show_roi_outline:
+        footprint_lbl = (
+            "Huella de datos S1 válidos"
+            if (is_partial_footprint and sc.s1 is not None)
+            else ("Huella de datos válidos" if is_partial_footprint else "Polígono analizado (AOI)")
+        )
         legend_entries.append(
-            {"kind": "box", "color": "none", "edge": "#D97706", "ls": "--", "lw": 1.3, "label": "Área de interés (ROI)"}
+            {"kind": "box", "color": "none", "edge": "#D97706", "ls": "--", "lw": 1.3, "label": footprint_lbl}
+        )
+    if is_partial_footprint and nodata_center_px is not None:
+        legend_entries.append(
+            {"kind": "box", "color": "#CBD5E1", "edge": "#64748B", "hatch": "///", "lw": 0.9, "label": "Sin datos (fuera de huella)"}
         )
 
     # 2. Optional ROI base imagery layers (clipped strictly to valid_mask)
@@ -1084,7 +1346,7 @@ def build_geopdf_map(
             getattr(res["post"], "flood_gdf", None),
             buffer_m=float(buffer_m),
             terrain=sc.terrain,
-            profile=getattr(sc, "profile", None),
+            profile=sc_profile,
             valid_mask=valid_mask,
             flood_mask=res["post"].flood_mask,
             perm_water_mask=res["post"].perm_water_mask,
@@ -1123,24 +1385,28 @@ def build_geopdf_map(
     perm_mask = res["post"].perm_water_mask
     if "perm_water" in active_layers and perm_mask is not None and perm_mask.any():
         _paste_roi_layer(render_mask_rgba(perm_mask, rgb=PERM_WATER_RGB, alpha=220), op, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#0F3D91", "label": "Agua permanente (JRC+MERIT)"})
+        legend_entries.append({"kind": "box", "color": "#0F3D91", "label": "Agua permanente (JRC 30m + MERIT 90m)"})
 
     m1_name = res["model_row"]["name"]
-    m1_pretty = format_model_display_name(res["model_row"])
+    m1_cfg = str(res["model_row"].get("config") or "")
+    m1_sensors = _CONFIG_SENSOR_LABELS.get(m1_cfg, m1_cfg or "SAR")
+    m1_thr = res["model_row"].get("threshold")
     if "flood_m1" in active_layers:
         _paste_roi_layer(render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=220), op, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#00B4FF", "edge": "#0369A1", "label": f"Inundación ({m1_name})"})
+        legend_entries.append(
+            {"kind": "box", "color": "#00B4FF", "edge": "#0369A1", "label": f"Agua detectada no perm. ({m1_name})"}
+        )
 
     if "proba" in active_layers:
         _paste_roi_layer(render_probability_rgba(res["proba"], valid_mask), op)
         legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("proba"), "label": "Probabilidad (0.25 -> >=0.80)"}
+            {"kind": "gradient", "colors": cmap_hex_stops("proba"), "label": "Prob. del modelo (0,25 -> >=0,80)"}
         )
 
     if "flood_m2" in active_layers and res2 is not None:
         m2_name = res2["model_row"]["name"]
         _paste_roi_layer(render_mask_rgba(res2["post"].flood_mask, rgb=MODEL2_WATER_RGB, alpha=210), op, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#A855F7", "label": f"Inundación ({m2_name})"})
+        legend_entries.append({"kind": "box", "color": "#A855F7", "label": f"Agua detectada ({m2_name})"})
 
     if "comparison" in active_layers and res2 is not None:
         _paste_roi_layer(
@@ -1154,12 +1420,14 @@ def build_geopdf_map(
         _paste_roi_layer(
             render_error_map_rgba(sc.label, res["post"].raw_water_mask, valid_mask), op, nearest=True
         )
-        legend_entries.append({"kind": "box", "color": "#22C55E", "label": "TP (Acierto agua)"})
-        legend_entries.append({"kind": "box", "color": "#EF4444", "label": "FP (Falso positivo)"})
-        legend_entries.append({"kind": "box", "color": "#FACC15", "label": "FN (Falso negativo)"})
+        legend_entries.append({"kind": "box", "color": "#008CFF", "label": "TP (Acierto agua)"})
+        legend_entries.append({"kind": "box", "color": "#F97316", "label": "FP (Exceso / falso pos.)"})
+        legend_entries.append({"kind": "box", "color": "#D946EF", "label": "FN (Omisión / falso neg.)"})
 
     if has_basemap:
-        legend_entries.append({"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Imagen satelital lindera (Esri)"})
+        legend_entries.append(
+            {"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Base satelital contexto (Esri · fecha ≠ evento)"}
+        )
 
     # Subtle internal graticule ticks/hairlines on the map viewport (pixel-center exact)
     lon_ticks, lon_step = _nice_graticule_ticks(fw, fe, target_n=4)
@@ -1187,6 +1455,10 @@ def build_geopdf_map(
     draw = ImageDraw.Draw(pil_map)
     line_w = max(2, round(2 * scale))
 
+    # Crisp thin chip bbox frame when showing partial swath coverage
+    if is_partial_footprint:
+        draw.rectangle((roi_x0, roi_y0, roi_x1, roi_y1), outline=(226, 232, 240), width=max(1, round(1.2 * scale)))
+
     # Draw dashed outline of lowland buffer if present
     for ring in lowland_rings:
         pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
@@ -1200,7 +1472,7 @@ def build_geopdf_map(
             gap_px=4.0 * scale,
         )
 
-    # 6. Draw dashed ROI polygon boundary over the map
+    # 6. Draw dashed valid-footprint / AOI polygon boundary over the map
     if show_roi_outline:
         for ring in _extract_roi_outline_wgs84(sc, valid_mask):
             pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
@@ -1214,10 +1486,10 @@ def build_geopdf_map(
                 gap_px=5.0 * scale,
             )
 
-    # 7. Draw Top-5 Hotspot markers directly on the georeferenced map frame
-    if "hotspots" in active_layers and res["summary"].get("hotspots"):
+    # 7. Draw 5 Largest Water Bodies markers (strictly interior representative points)
+    if "hotspots" in active_layers and summary.get("hotspots"):
         r = max(7, round(8 * scale))
-        for hs in res["summary"]["hotspots"][:5]:
+        for hs in summary["hotspots"][:5]:
             px_x, px_y = _wgs84_to_px(hs["lon"], hs["lat"])
             draw.ellipse(
                 (round(px_x) - r, round(px_y) - r, round(px_x) + r, round(px_y) + r),
@@ -1225,21 +1497,27 @@ def build_geopdf_map(
                 outline=(255, 255, 255),
                 width=line_w,
             )
-        legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "Focos críticos (Top 5)"})
+        legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "5 mayores cuerpos de agua"})
 
-    # 8. Composite crisp cartographic North rose INSIDE the map frame (top-right corner)
+    # 8. Composite internal cartographic North rose & optional "Sin datos" badge on the map viewport
     north_sz = round(58 * scale)
     north_margin = round(12 * scale)
     north_badge = _render_north_arrow_badge(north_sz, dpi_val)
     pil_map_rgba = pil_map.convert("RGBA")
     pil_map_rgba.alpha_composite(north_badge, (out_w - north_sz - north_margin, north_margin))
+    if is_partial_footprint and nodata_center_px is not None:
+        nd_w, nd_h = round(96 * scale), round(26 * scale)
+        nd_badge = _render_nodata_badge(nd_w, nd_h, dpi_val)
+        nx = max(roi_x0 + 4, min(roi_x1 - nd_w - 4, nodata_center_px[0] - nd_w // 2))
+        ny = max(roi_y0 + 4, min(roi_y1 - nd_h - 4, nodata_center_px[1] - nd_h // 2))
+        pil_map_rgba.alpha_composite(nd_badge, (nx, ny))
     pil_map = pil_map_rgba.convert("RGB")
 
-    # 9. Assemble print-ready light cartographic sheet (150 or 300 DPI) with exact EPSG:4326 Affine + NEATLINE
+    # 9. Assemble print-ready light cartographic sheet (300 or 150 DPI) with exact EPSG:4326 Affine + NEATLINE
     pad = round(28 * scale)
     hdr_h = round(106 * scale)
-    ftr_h = round(56 * scale)
-    leg_w = round(435 * scale)
+    ftr_h = round(58 * scale)
+    leg_w = round(470 * scale)
     gap = round(18 * scale)
     collar_l = round(68 * scale)
     collar_r = round(18 * scale)
@@ -1257,7 +1535,7 @@ def build_geopdf_map(
     map_y0 = frame_y0 + collar_t
     sidebar_h = frame_h + gap + ftr_h
 
-    # Resolve dynamic location title & human-readable model subtitle
+    # Resolve scientifically exact location title & neutral technical subtitle (no promotional claims)
     clean_custom = (custom_title or "").strip()
     if clean_custom:
         title = clean_custom
@@ -1269,7 +1547,7 @@ def build_geopdf_map(
                 loc_label = ev
             else:
                 loc_label = f"{(rs + rn) / 2:.3f}, {(rw + re_) / 2:.3f}"
-        title = f"Zona de inundación de {loc_label}"
+        title = f"Agua superficial detectada — {loc_label}"
 
     date_parts = []
     if sc.s1_date:
@@ -1277,7 +1555,8 @@ def build_geopdf_map(
     if sc.s2_date:
         date_parts.append(f"S2: {sc.s2_date}")
     date_str = "  |  ".join(date_parts) if date_parts else f"Escena: {sc.scene_id}"
-    subtitle = f"Modelo: {m1_pretty}  |  {date_str}"
+    thr_txt = f"  |  Umbral: {_fmt_num_es(float(m1_thr), 2)}" if m1_thr is not None else ""
+    subtitle = f"Modelo: {m1_name} ({m1_sensors}){thr_txt}  |  {date_str}"
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1324,6 +1603,9 @@ def build_geopdf_map(
             has_basemap=has_basemap,
             opacity_pct=int(op * 100),
             dpi=dpi_val,
+            utm_crs=utm_crs,
+            utm_zone=utm_zone,
+            pixel_res_m=pixel_res_m,
         )
         _render_geopdf_legend_png(
             leg_png,
@@ -1333,6 +1615,8 @@ def build_geopdf_map(
             res=res,
             dpi=dpi_val,
             extra_kpis=extra_kpis,
+            is_partial_footprint=is_partial_footprint,
+            pixel_res_m=pixel_res_m,
         )
 
         # Clean white print canvas
@@ -1379,7 +1663,7 @@ def build_geopdf_map(
             NEATLINE=neatline_wkt,
             TITLE=title,
             AUTHOR="Flood Mapper MVP",
-            SUBJECT=f"Detección de agua superficial — {m1_pretty}",
+            SUBJECT=f"Detección de agua superficial — {m1_name} ({m1_sensors})",
         )
         return out_pdf.read_bytes()
 

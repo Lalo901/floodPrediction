@@ -100,25 +100,26 @@ def render_references_popover_content(
     m2_name = res2["model_row"]["name"] if res2 else "Modelo 2"
 
     sections = [
-        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>CLASIFICACIÓN Y FOCOS</div>",
-        _swatch_row(_box_sym("rgba(0,180,255,0.75)", "#0284C7"), f"Inundación detectada ({m1_name})", "Polígonos interactivos (pasar el mouse o clic para ha y confianza)"),
-        _swatch_row(_box_sym("rgba(15,61,145,0.92)", "#60A5FA"), "Agua permanente (JRC 30m + MERIT)", "Ríos, lagos y cuerpos de agua permanentes"),
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>CLASIFICACIÓN Y CUERPOS DE AGUA</div>",
+        _swatch_row(_box_sym("rgba(0,180,255,0.75)", "#0284C7"), f"Agua detectada ({m1_name})", "Polígonos interactivos (pasar el mouse o clic para ha y probabilidad)"),
+        _swatch_row(_box_sym("rgba(15,61,145,0.92)", "#60A5FA"), "Agua permanente (JRC 30m + MERIT 90m)", "Ríos, lagos y cuerpos de agua permanentes"),
         _swatch_row(_box_sym("rgba(245,158,11,0.38)", "#D97706", dashed=True), "Franja cota baja (Buffer UTM + HAND <= 2 m)", "Terreno seco adyacente sin barrera topográfica (opcional; no es simulación hidráulica)"),
-        _swatch_row(_box_sym("rgba(168,85,247,0.82)", "#D8B4FE"), f"Inundación secundaria ({m2_name})", "Capa individual al comparar 2 modelos"),
-        _swatch_row(_circle_sym("#FF5722", "#FFFFFF"), "Focos críticos (Top 5)", "Polígonos inundados de mayor área (borde amarillo = enfocado)"),
-        _swatch_row(_box_sym("rgba(0,180,255,0.14)", "#00B4FF", dashed=True), "Área de interés (AOI)", "Polígono o encuadre analizado"),
+        _swatch_row(_box_sym("rgba(168,85,247,0.82)", "#D8B4FE"), f"Agua secundaria ({m2_name})", "Capa individual al comparar 2 modelos"),
+        _swatch_row(_circle_sym("#FF5722", "#FFFFFF"), "5 mayores cuerpos de agua", "Polígonos de mayor área (punto interior; borde amarillo = enfocado)"),
+        _swatch_row(_box_sym("rgba(0,180,255,0.14)", "#00B4FF", dashed=True), "Huella de datos válidos / AOI", "Encuadre analizado o polígono de datos S1 válidos"),
         "<hr style='border:0;border-top:1px solid #334155;margin:8px 0'>",
         "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>COMPARACIÓN Y VALIDACIÓN</div>",
-        _swatch_row(_box_sym("#008CFF", "#93C5FD"), "Consenso M1 y M2", "Ambos modelos detectan inundación"),
+        _swatch_row(_box_sym("#008CFF", "#93C5FD"), "Consenso M1 y M2", "Ambos modelos detectan agua superficial"),
         _swatch_row(_box_sym("#F97316", "#FDBA74"), f"Solo {m1_name}", "Detectado únicamente por el modelo principal"),
         _swatch_row(_box_sym("#D946EF", "#F0ABFC"), f"Solo {m2_name}", "Detectado únicamente por el modelo secundario"),
-        _swatch_row(_box_sym("#22C55E", "#86EFAC"), "Ground Truth / TP (Acierto)", "Coincidencia exacta con LabelHand (Sen1Floods11)"),
-        _swatch_row(_box_sym("#EF4444", "#FCA5A5"), "FP (Falso positivo)", "Predicho como agua, etiquetado seco"),
-        _swatch_row(_box_sym("#FACC15", "#FEF08A"), "FN (Falso negativo)", "Agua real omitida por el modelo"),
+        _swatch_row(_box_sym("#22C55E", "#86EFAC"), "Ground Truth (LabelHand)", "Referencia manual de agua (Sen1Floods11)"),
+        _swatch_row(_box_sym("#008CFF", "#93C5FD"), "TP (Acierto · azul)", "Agua real correctamente detectada contra LabelHand"),
+        _swatch_row(_box_sym("#F97316", "#FDBA74"), "FP (Falso positivo · naranja)", "Predicho como agua, etiquetado seco"),
+        _swatch_row(_box_sym("#D946EF", "#F0ABFC"), "FN (Falso negativo · magenta)", "Agua real omitida por el modelo"),
         "<hr style='border:0;border-top:1px solid #334155;margin:8px 0'>",
-        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>TERRENO, ÍNDICES Y CONFIANZA (MATPLOTLIB)</div>",
-        _swatch_row(_grad_sym(cmap_css_gradient("proba")), "Probabilidad / Confianza (YlGnBu)", "Agua clara P = 0.25 → Azul profundo P ≥ 0.80"),
-        _swatch_row(_grad_sym(cmap_css_gradient("water_index")), "MNDWI / NDWI (BrBG · Sentinel-2)", "Marrón seco (-0.5) → Blanco (0) → Turquesa/agua (+0.5)"),
+        "<div style='font-size:11px;font-weight:700;letter-spacing:0.05em;color:#00B4FF;margin-bottom:4px'>TERRENO, ÍNDICES Y PROBABILIDAD (MATPLOTLIB)</div>",
+        _swatch_row(_grad_sym(cmap_css_gradient("proba")), "Probabilidad del modelo (YlGnBu)", "Agua clara Prob. = 0,25 → Azul profundo Prob. ≥ 0,80"),
+        _swatch_row(_grad_sym(cmap_css_gradient("water_index")), "MNDWI / NDWI (BrBG · Sentinel-2)", "Marrón seco (-0,5) → Blanco (0) → Turquesa/agua (+0,5)"),
         _swatch_row(_grad_sym(cmap_css_gradient("hand")), "HAND — Altura sobre drenaje (terrain)", "Azul 0 m (drenaje) → Verde → Tierra ≥ 25 m"),
         _swatch_row(_box_sym("rgba(99,102,241,0.65)", "#818CF8"), "Zonas bajas (HAND <= 2 m)", "Depresiones topográficas próximas al cauce"),
         _swatch_row(_grad_sym(cmap_css_gradient("slope")), "Pendiente — Slope ° (RdYlGn_r)", "Verde 0° (plano) → Amarillo → Rojo ≥ 20°"),
@@ -147,7 +148,7 @@ def render_geopdf_export_section(
     res2: dict[str, Any] | None,
     key_prefix: str = "tools",
 ) -> None:
-    """Interactive layer picker + on-demand print-ready ISO 32000 Georeferenced GeoPDF generator (150/300 DPI)."""
+    """Interactive layer picker + on-demand print-ready ISO 32000 Georeferenced GeoPDF generator (300/150 DPI)."""
     sc = res["scene"]
     m1_name = res["model_row"]["name"]
     stem = f"{sc.scene_id}_{m1_name}"
@@ -155,36 +156,36 @@ def render_geopdf_export_section(
     custom_title = st.text_input(
         "Título del mapa (opcional)",
         value="",
-        placeholder="Automático según ubicación (ej. Zona de inundación de Zárate, Argentina)",
+        placeholder="Automático según ubicación (ej. Agua superficial detectada — Zárate, Argentina)",
         key=f"{key_prefix}_geopdf_title",
     )
     include_basemap = st.checkbox(
-        "Incluir imagen satelital lindera (Esri)",
+        "Incluir base satelital de contexto (Esri)",
         value=True,
         key=f"{key_prefix}_geopdf_basemap",
     )
     dpi_pick = st.segmented_control(
         "Resolución de impresión",
-        options=["150 DPI (Rápido)", "300 DPI (Impresión)"],
-        default="150 DPI (Rápido)",
+        options=["300 DPI (Impresión)", "150 DPI (Rápido)"],
+        default="300 DPI (Impresión)",
         key=f"{key_prefix}_geopdf_dpi",
-    ) or "150 DPI (Rápido)"
+    ) or "300 DPI (Impresión)"
     dpi_val = 300 if "300" in dpi_pick else 150
 
     available: dict[str, str] = {}
     if res["post"].perm_water_mask is not None and res["post"].perm_water_mask.any():
         available["Agua permanente"] = "perm_water"
-    available[f"Inundación {m1_name}"] = "flood_m1"
-    available["Focos críticos (Top 5)"] = "hotspots"
+    available[f"Agua detectada ({m1_name})"] = "flood_m1"
+    available["5 mayores cuerpos de agua"] = "hotspots"
     if len(res["post"].flood_gdf) > 0:
         available["Franja cota baja (Buffer UTM + HAND)"] = "lowland_buffer"
     if sc.s2 is not None:
         available["Sentinel-2 RGB Natural"] = "s2_rgb"
     if sc.s1 is not None and bool((sc.s1 == sc.s1).any()):
         available["S1 SAR (Radar VV/VH)"] = "s1_sar"
-    available["Probabilidad / Confianza"] = "proba"
+    available["Probabilidad del modelo"] = "proba"
     if res2 is not None:
-        available[f"Inundación {res2['model_row']['name']}"] = "flood_m2"
+        available[f"Agua detectada ({res2['model_row']['name']})"] = "flood_m2"
         available["Comparación M1 vs M2"] = "comparison"
     if sc.s2 is not None:
         available["MNDWI (Agua S2)"] = "mndwi"
@@ -196,7 +197,7 @@ def render_geopdf_export_section(
     if sc.label is not None:
         available["Errores (TP/FP/FN)"] = "error_map"
 
-    # Clean operational defaults: Esri satellite base + ROI outline + permanent water + flood + hotspots
+    # Clean operational defaults: Esri satellite base + valid footprint + permanent water + water + top 5
     # (lowland_buffer stays OFF by default per Option A)
     defaults = [
         lbl
@@ -208,7 +209,7 @@ def render_geopdf_export_section(
         defaults.append("Comparación M1 vs M2")
 
     picked_labels = st.multiselect(
-        "Capas a incluir sobre el ROI",
+        "Capas a incluir sobre la escena",
         options=list(available.keys()),
         default=defaults,
         key=f"{key_prefix}_geopdf_layers",

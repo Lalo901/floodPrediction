@@ -143,15 +143,16 @@ def extract_top_hotspots(
     flood_gdf: gpd.GeoDataFrame,
     top_n: int = 5,
 ) -> list[dict[str, Any]]:
-    """Return top-N largest flood polygons with WGS84 centroid coordinates and Google Maps link."""
+    """Return top-N largest water bodies with guaranteed-interior WGS84 coordinates and Google Maps link."""
     if len(flood_gdf) == 0:
         return []
     ordered = flood_gdf.sort_values("area_ha", ascending=False).head(top_n)
     utm_crs = ordered.estimate_utm_crs()
-    centroids_wgs84 = ordered.to_crs(utm_crs).geometry.centroid.to_crs("EPSG:4326")
+    # representative_point() is guaranteed strictly inside concave/C-shaped polygons (unlike centroid)
+    pts_wgs84 = ordered.to_crs(utm_crs).geometry.representative_point().to_crs("EPSG:4326")
 
     hotspots: list[dict[str, Any]] = []
-    for rank, ((_, row), pt) in enumerate(zip(ordered.iterrows(), centroids_wgs84, strict=True), start=1):
+    for rank, ((_, row), pt) in enumerate(zip(ordered.iterrows(), pts_wgs84, strict=True), start=1):
         lat = round(float(pt.y), 5)
         lon = round(float(pt.x), 5)
         hotspots.append(
@@ -166,13 +167,37 @@ def extract_top_hotspots(
     return hotspots
 
 
+def _estimate_utm_info(
+    bounds: tuple[float, float, float, float],
+    crs: Any = "EPSG:4326",
+    polygon_geojson: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Return `(epsg_code, human_utm_zone)` for the local metric UTM CRS used for area calculations."""
+    geom = shape(polygon_geojson) if polygon_geojson is not None else box(*bounds)
+    gdf = gpd.GeoDataFrame(geometry=[geom], crs="EPSG:4326" if polygon_geojson else crs)
+    if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
+        gdf = gdf.to_crs("EPSG:4326")
+    utm = gdf.estimate_utm_crs()
+    epsg = utm.to_epsg()
+    if epsg is not None:
+        code = f"EPSG:{epsg}"
+        if 32601 <= epsg <= 32660:
+            zone_lbl = f"UTM {epsg - 32600}N"
+        elif 32701 <= epsg <= 32760:
+            zone_lbl = f"UTM {epsg - 32700}S"
+        else:
+            zone_lbl = utm.name or code
+        return code, zone_lbl
+    return str(utm), utm.name or "UTM local"
+
+
 def compute_scene_reliability_badge(
     config_used: str,
     cloud_pct: float | None = None,
     lag_days: int | None = None,
     uncertain_area_pct: float = 0.0,
 ) -> dict[str, str]:
-    """Classify operational confidence level for decision-makers."""
+    """Classify operational sensor mode and scientific caveats for decision-makers."""
     if config_used == "S2_only":
         if cloud_pct is not None and cloud_pct > 35.0:
             return {
@@ -186,10 +211,10 @@ def compute_scene_reliability_badge(
         if cloud_pct is None or cloud_pct <= 15.0:
             return {
                 "level": "high",
-                "title": "Alta confiabilidad óptica (Sentinel-2 despejado + Terreno)",
+                "title": "Modo óptico despejado (Sentinel-2 + Terreno)",
                 "detail": (
-                    "Escena óptica independiente de 10 m con baja nubosidad, "
-                    "procesada con modelo supervisado Sentinel-2 + HAND/Pendiente."
+                    "Escena óptica de ~10 m con baja nubosidad. "
+                    "Sin agua detectada no equivale a zona segura (posible omisión bajo vegetación o sombras)."
                 ),
             }
         return {
@@ -207,14 +232,17 @@ def compute_scene_reliability_badge(
             "detail": (
                 "Escena procesada con override diagnóstico de nubes (35%–50%). "
                 "Los píxeles cubiertos por nubes en Sentinel-2 quedan enmascarados; "
-                "valida los sectores nubosos comparando con Config A (SAR)."
+                "contrastar los sectores nubosos con Config A (SAR)."
             ),
         }
     if config_used == "B" and (cloud_pct is None or cloud_pct <= 15.0) and (lag_days is None or lag_days <= 2):
         return {
             "level": "high",
-            "title": "Alta confiabilidad operativa (Config B: S1 + S2 despejado)",
-            "detail": "Fusión SAR + óptica con baja nubosidad y desfase mínimo. Máxima precisión esperada.",
+            "title": "Modo multimodal despejado (Config B: S1 + S2 + Terreno)",
+            "detail": (
+                "Fusión SAR + óptica con baja nubosidad y desfase mínimo. "
+                "Sin agua detectada no implica ausencia total (puede haber omisión bajo vegetación)."
+            ),
         }
     if uncertain_area_pct > 12.0:
         return {
@@ -222,7 +250,7 @@ def compute_scene_reliability_badge(
             "title": "Precaución: zona con incertidumbre moderada/alta",
             "detail": (
                 f"El {uncertain_area_pct:.1f}% del área presenta probabilidades intermedias (0.35–0.65). "
-                "Revisa las capas de Probabilidad y NDWI/MNDWI antes de tomar decisiones."
+                "Revisa las capas de Probabilidad y MNDWI antes de tomar decisiones."
             ),
         }
     if config_used == "A":
@@ -231,7 +259,7 @@ def compute_scene_reliability_badge(
             "title": "Modo operativo todo-clima (Config A: SAR + Terreno)",
             "detail": (
                 "Funciona bajo nubes y tormentas. En zonas áridas planas puede haber falsos positivos en suelo seco; "
-                "validar con HAND y, cuando despeje, con Config B."
+                "validar con HAND y, cuando despeje, con escena óptica."
             ),
         }
     return {
@@ -250,16 +278,22 @@ def summarize_analysis(
     polygon_geojson: dict[str, Any] | None = None,
     proba_map: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Produce structured metric area + zonal statistics + hotspots summary for UI and AI tools."""
+    """Produce structured metric area + zonal statistics + largest water bodies summary for UI and AI tools."""
     aoi_ha = compute_aoi_area_ha(bounds, crs=crs, polygon_geojson=polygon_geojson)
+    utm_crs_code, utm_zone_label = _estimate_utm_info(bounds, crs=crs, polygon_geojson=polygon_geojson)
     flooded_ha = float(post.flood_gdf["area_ha"].sum()) if len(post.flood_gdf) > 0 else 0.0
     perm_water_ha = (
         float(post.perm_water_gdf["area_ha"].sum()) if len(post.perm_water_gdf) > 0 else 0.0
     )
 
     valid_px = int(np.count_nonzero(valid_mask))
-    flood_px = int(np.count_nonzero(post.flood_mask > 0))
-    flooded_pct = (100.0 * flood_px / valid_px) if valid_px > 0 else 0.0
+    total_px = max(int(valid_mask.size), 1)
+    valid_pixel_pct = 100.0 * valid_px / total_px
+    # Metric observed footprint area: exact polygon area when polygon_geojson is clipped,
+    # or proportional valid coverage of the raster bbox when sensor swath has NaN margins
+    bbox_ha = compute_aoi_area_ha(bounds, crs=crs, polygon_geojson=None)
+    valid_area_ha = bbox_ha * (valid_px / total_px)
+    flooded_pct = (100.0 * flooded_ha / valid_area_ha) if valid_area_ha > 0 else 0.0
 
     conf = (
         compute_confidence_breakdown(post.flood_mask, proba_map, valid_mask, flooded_ha)
@@ -269,6 +303,12 @@ def summarize_analysis(
 
     return {
         "aoi_ha": round(aoi_ha, 2),
+        "bbox_ha": round(bbox_ha, 2),
+        "valid_area_ha": round(valid_area_ha, 2),
+        "valid_pixels": valid_px,
+        "total_pixels": total_px,
+        "utm_crs": utm_crs_code,
+        "utm_zone": utm_zone_label,
         "flooded_ha": round(flooded_ha, 2),
         "perm_water_ha": round(perm_water_ha, 2),
         "total_water_ha": round(flooded_ha + perm_water_ha, 2),
@@ -277,7 +317,7 @@ def summarize_analysis(
         if len(post.flood_gdf) > 0
         else 0.0,
         "flooded_pct_of_valid": round(flooded_pct, 2),
-        "valid_pixel_pct": round(100.0 * valid_px / max(valid_mask.size, 1), 2),
+        "valid_pixel_pct": round(valid_pixel_pct, 2),
         "confidence": conf,
         "hotspots": extract_top_hotspots(post.flood_gdf, top_n=5),
         "zonal_stats": compute_zonal_stats(post.flood_mask, terrain),

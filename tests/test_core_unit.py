@@ -95,10 +95,10 @@ def test_layers_error_map_and_data_url():
     y_pred = np.array([[1, 1], [1, 0]], dtype=np.uint8)
     valid = np.ones((2, 2), dtype=bool)
     err = render_error_map_rgba(y_true, y_pred, valid)
-    assert tuple(err[0, 0]) == (0, 0, 0, 0)           # -1 ignored -> transparent
-    assert err[0, 1, 1] > 150                         # TP -> green
-    assert err[1, 0, 0] > 150 and err[1, 0, 1] < 100  # FP -> red
-    assert err[1, 1, 0] > 150 and err[1, 1, 1] > 150  # FN -> yellow
+    assert tuple(err[0, 0]) == (0, 0, 0, 0)                      # -1 ignored -> transparent
+    assert err[0, 1, 2] == 255 and err[0, 1, 0] == 0             # TP -> blue
+    assert err[1, 0, 0] == 249 and err[1, 0, 1] == 115           # FP -> orange
+    assert err[1, 1, 0] == 217 and err[1, 1, 2] == 239           # FN -> magenta
 
     # 2-model comparison layer
     m1 = np.array([[1, 1], [0, 0]], dtype=np.uint8)

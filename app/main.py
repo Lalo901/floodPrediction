@@ -744,8 +744,8 @@ def _build_result_map(
             fill=True,
             fill_color="#FF5722",
             fill_opacity=0.95,
-            popup=f"Foco {hs['foco']}: {hs['area_ha']} ha ({hs['lat']}, {hs['lon']})",
-            tooltip=f"Foco crítico {hs['foco']} ({hs['area_ha']} ha)",
+            popup=f"Cuerpo de agua {hs['foco']}: {hs['area_ha']} ha ({hs['lat']}, {hs['lon']})",
+            tooltip=f"Mayor cuerpo de agua {hs['foco']} ({hs['area_ha']} ha)",
         ).add_to(m)
 
     if focused_hotspot is not None:
@@ -1077,12 +1077,12 @@ def _render_help_popover() -> None:
     st.divider()
     st.markdown("**Leyenda de capas**")
     st.markdown(
-        "- **Azul marino:** Agua permanente (JRC 30 m + MERIT)\n"
-        "- **Azul cian:** Inundación detectada (polígonos interactivos)\n"
+        "- **Azul marino:** Agua permanente (JRC 30 m + MERIT 90 m)\n"
+        "- **Azul cian:** Agua superficial detectada (polígonos interactivos)\n"
         "- **Ámbar punteado (opcional):** Franja adyacente de cota baja (Buffer UTM + HAND <= 2 m)\n"
-        "- **Puntos naranjas:** Top 5 focos críticos\n"
+        "- **Puntos naranjas:** 5 mayores cuerpos de agua\n"
         "- **Comparación:** Azul = Consenso | Naranja = Solo M1 | Magenta = Solo M2\n"
-        "- **Errores:** Verde = TP | Rojo = FP | Amarillo = FN"
+        "- **Errores:** Azul = TP | Naranja = FP | Magenta = FN"
     )
     st.divider()
     st.caption(
@@ -1742,21 +1742,21 @@ def _render_map_workspace(
     legend_parts = [
         f"**Opacidad:** {op_pick}",
         "**Azul marino:** Agua permanente",
-        "**Azul cian:** Inundación interactiva (hover/clic)",
-        "**Puntos naranjas:** Top 5 focos",
+        "**Azul cian:** Agua detectada interactiva (hover/clic)",
+        "**Puntos naranjas:** 5 mayores cuerpos de agua",
     ]
     if show_lowland_buf:
         legend_parts.append(f"**Ámbar punteado:** Franja cota baja (+{lowland_buf_m} m · HAND <= 2 m)")
     if focused_hotspot is not None:
         legend_parts.append(
-            f"**Enfocado:** Foco {focused_hotspot['foco']} ({focused_hotspot['area_ha']} ha)"
+            f"**Enfocado:** Cuerpo de agua {focused_hotspot['foco']} ({focused_hotspot['area_ha']} ha)"
         )
     if res2 is not None:
         legend_parts.append(
             f"**Comparación:** Azul = Consenso · Naranja = `{m_row['name']}` · Magenta = `{res2['model_row']['name']}`"
         )
     if sc.label is not None:
-        legend_parts.append("**Errores:** Verde = TP · Rojo = FP · Amarillo = FN")
+        legend_parts.append("**Errores:** Azul = TP · Naranja = FP · Magenta = FN")
     st.caption(" | ".join(legend_parts))
 
     badge = compute_scene_reliability_badge(
@@ -1777,34 +1777,49 @@ def _render_map_workspace(
         if sc.cloud_pct is not None
         else ("N/D (Sen1Floods11 offline)" if sc.source == "offline" else "N/D")
     )
+    valid_ha = float(summary.get("valid_area_ha", summary["aoi_ha"]))
+    utm_zone = summary.get("utm_zone") or "UTM local"
     st.caption(
         f"Escena: `{sc.scene_id}` ({sc.event_name}) | "
         f"M1: `{m_row['name']}` (Config {m_row['config']}) | "
         f"S1: `{sc.s1_date or 'N/D'}` ({sc.orbit or 'N/D'}) | "
         f"S2: `{sc.s2_date or 'No disponible'}` | "
         f"Nubes S2: `{cloud_txt}` | "
+        f"Área válida: `{valid_ha:,.1f} / {summary['aoi_ha']:,.1f} ha` ({utm_zone}) | "
         f"Desfase S1-S2: `{f'{res['lag_days']}d' if res['lag_days'] is not None else 'N/D'}` | "
         f"Tiempo: `{res['elapsed_s']}s`"
     )
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric(
-        "Inundación (ha)",
+        "Agua detectada (ha)",
         f"{summary['flooded_ha']:,.1f}",
-        delta=f"Alta conf.: {conf['high_conf_ha']:,.1f} ha ({conf['high_conf_pct']:.0f}%)",
+        delta=f"Prob. ≥ 0,8: {conf['high_conf_ha']:,.1f} ha ({conf['high_conf_pct']:.0f}%)",
+        help="Agua superficial detectada (no permanente) en la fecha de la escena; no implica crecida nueva sin imagen previa.",
     )
     k2.metric("Agua permanente (ha)", f"{summary['perm_water_ha']:,.1f}")
-    k3.metric("% Área válida", f"{summary['flooded_pct_of_valid']:.1f}%")
-    k4.metric("Focos / Polígonos", f"{summary['flood_polygon_count']:,}")
+    k3.metric(
+        "% Área válida",
+        f"{summary['flooded_pct_of_valid']:.1f}%",
+        help=(
+            f"Porcentaje sobre el área válida observada ({valid_ha:,.1f} ha). "
+            f"Encuadre total del chip/AOI: {summary['aoi_ha']:,.1f} ha."
+        ),
+    )
+    k4.metric("Polígonos", f"{summary['flood_polygon_count']:,}")
     if live_m is not None:
         k5.metric(
-            "Flood IoU (vivo)",
+            "IoU de este chip",
             f"{live_m['iou']:.4f}",
-            delta=f"F1 {live_m['f1']:.3f}",
-            help="Evalúa agua superficial total detectada contra LabelHand, ignorando -1.",
+            delta=f"Rec {live_m['recall']:.3f} · F1 {live_m['f1']:.3f}",
+            help=(
+                "Evaluación en modo demostración contra etiqueta manual (LabelHand, ignorando -1). "
+                f"Precisión {live_m['precision']:.4f} · Recall {live_m['recall']:.4f}. "
+                "Recall < Precisión indica tendencia a omitir agua bajo vegetación."
+            ),
         )
     else:
-        k5.metric("AOI total (ha)", f"{summary['aoi_ha']:,.1f}")
+        k5.metric("Área válida (ha)", f"{valid_ha:,.1f}", help=f"Encuadre total del AOI: {summary['aoi_ha']:,.1f} ha")
 
     if res2 is not None:
         m2_row = res2["model_row"]
@@ -1815,34 +1830,36 @@ def _render_map_workspace(
             {
                 "Modelo": m_row["name"],
                 "Config": m_row["config"],
-                "Inundación (ha)": summary["flooded_ha"],
-                "Alta Conf. (ha)": conf["high_conf_ha"],
+                "Agua detectada (ha)": summary["flooded_ha"],
+                "Prob. ≥ 0,8 (ha)": conf["high_conf_ha"],
                 "Polígonos": summary["flood_polygon_count"],
-                "Flood IoU": round(live_m["iou"], 4) if live_m else None,
+                "IoU chip": round(live_m["iou"], 4) if live_m else None,
+                "Recall": round(live_m["recall"], 4) if live_m else None,
                 "F1": round(live_m["f1"], 4) if live_m else None,
                 "Tiempo (s)": res["elapsed_s"],
             },
             {
                 "Modelo": m2_row["name"],
                 "Config": m2_row["config"],
-                "Inundación (ha)": sum2["flooded_ha"],
-                "Alta Conf. (ha)": sum2["confidence"]["high_conf_ha"],
+                "Agua detectada (ha)": sum2["flooded_ha"],
+                "Prob. ≥ 0,8 (ha)": sum2["confidence"]["high_conf_ha"],
                 "Polígonos": sum2["flood_polygon_count"],
-                "Flood IoU": round(lm2["iou"], 4) if lm2 else None,
+                "IoU chip": round(lm2["iou"], 4) if lm2 else None,
+                "Recall": round(lm2["recall"], 4) if lm2 else None,
                 "F1": round(lm2["f1"], 4) if lm2 else None,
                 "Tiempo (s)": res2["elapsed_s"],
             },
         ]
         st.dataframe(pd.DataFrame(comp_rows), width="stretch", hide_index=True)
         delta_ha = sum2["flooded_ha"] - summary["flooded_ha"]
-        delta_txt = f"Delta Inundación (M2 - M1): `{delta_ha:+.1f} ha`"
+        delta_txt = f"Delta Agua detectada (M2 - M1): `{delta_ha:+.1f} ha`"
         if live_m and lm2:
-            delta_txt += f" | Delta Flood IoU (M2 - M1): `{lm2['iou'] - live_m['iou']:+.4f}`"
+            delta_txt += f" | Delta IoU chip (M2 - M1): `{lm2['iou'] - live_m['iou']:+.4f}`"
         st.caption(delta_txt)
 
     col_left, col_exp = st.columns([2, 1])
     with col_left:
-        st.markdown("#### Top 5 Focos Críticos de Inundación")
+        st.markdown("#### 5 Mayores Cuerpos de Agua")
         hotspots = summary.get("hotspots", [])
         if hotspots:
             hs_df = pd.DataFrame(hotspots)
@@ -1858,25 +1875,26 @@ def _render_map_workspace(
         else:
             st.caption("No se detectaron polígonos por encima del área mínima configurada.")
 
-        st.markdown("#### Estadísticas Zonales (dentro de la inundación)")
+        st.markdown("#### Estadísticas Zonales (dentro del agua detectada)")
         zstats = summary.get("zonal_stats", {})
         if zstats:
             z_df = pd.DataFrame(zstats).T.reset_index().rename(columns={"index": "Variable"})
             st.dataframe(z_df, width="stretch", hide_index=True)
         else:
-            st.caption("Sin datos de terreno o sin píxeles inundados detectados.")
+            st.caption("Sin datos de terreno o sin píxeles de agua detectados.")
 
         if live_m is not None:
             st.caption(
-                f"Evaluación agua total vs LabelHand (ignorando -1): "
-                f"IoU `{live_m['iou']:.4f}` · F1 `{live_m['f1']:.4f}` · "
-                f"Precision `{live_m['precision']:.4f}` · Recall `{live_m['recall']:.4f}`"
+                f"Validación de este chip vs LabelHand (ignorando -1): "
+                f"IoU `{live_m['iou']:.4f}` · Precisión `{live_m['precision']:.4f}` · "
+                f"Recall `{live_m['recall']:.4f}` · F1 `{live_m['f1']:.4f}` | "
+                f"TP `{live_m['tp']:,}` · FP `{live_m['fp']:,}` · FN `{live_m['fn']:,}` · TN `{live_m['tn']:,}`"
             )
 
     with col_exp:
         st.markdown("#### Exportación")
-        st.metric("Alta confianza (P >= 80%)", f"{conf['high_conf_ha']:,.1f} ha")
-        st.metric("Confianza moderada", f"{conf['moderate_conf_ha']:,.1f} ha")
+        st.metric("Prob. ≥ 0,8", f"{conf['high_conf_ha']:,.1f} ha")
+        st.metric("Prob. < 0,8 (moderada)", f"{conf['moderate_conf_ha']:,.1f} ha")
         st.download_button(
             "Descargar GeoTIFF (Raster)",
             data=Path(res["tif_path"]).read_bytes(),

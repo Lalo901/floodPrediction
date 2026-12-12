@@ -3,7 +3,7 @@
 Standard disaster-response water palette (Copernicus EMS inspired):
   - Permanent water : Deep navy blue  (15, 61, 145)
   - Detected flood  : Bright cyan/blue (0, 180, 255)
-  - Error map       : TP green, FP red, FN yellow
+  - Error map       : TP blue, FP orange, FN magenta (colorblind-safe)
   - Model comparison: Consensus blue, Only M1 orange, Only M2 magenta
 """
 
@@ -222,7 +222,7 @@ def render_error_map_rgba(
     valid_mask: np.ndarray,
     alpha: int = 195,
 ) -> np.ndarray:
-    """Render TP (green), FP (red), FN (yellow) validation overlay; TN and -1 stay transparent."""
+    """Render TP (blue), FP (orange), FN (magenta) validation overlay (colorblind-safe); TN and -1 stay transparent."""
     h, w = y_true.shape
     out = np.zeros((h, w, 4), dtype=np.uint8)
     usable = valid_mask & (y_true != -1)
@@ -233,9 +233,9 @@ def render_error_map_rgba(
     fp = (~yt) & yp & usable
     fn = yt & (~yp)
 
-    out[tp] = (34, 197, 94, alpha)    # Green: True Positive
-    out[fp] = (239, 68, 68, alpha)    # Red: False Positive
-    out[fn] = (250, 204, 21, alpha)   # Yellow: False Negative
+    out[tp] = (0, 140, 255, alpha)     # Blue (#008CFF): True Positive
+    out[fp] = (249, 115, 22, alpha)    # Orange (#F97316): False Positive
+    out[fn] = (217, 70, 239, alpha)    # Magenta (#D946EF): False Negative
     return out
 
 
