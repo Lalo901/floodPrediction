@@ -2488,7 +2488,7 @@ def main() -> None:
                     max_value=100.0,
                     format="%.1f%%",
                     width=112,
-                    help="Intersección sobre Unión (IoU): superposición entre el área segmentada y el agua real en las 90 escenas de prueba.",
+                    help="IoU de la clase agua (Intersección sobre Unión): superposición espacial entre la máscara de agua predicha y la referencia manual (ground truth) en 90 escenas de prueba.",
                 ),
                 "IoU Bolivia": st.column_config.ProgressColumn(
                     "IoU Bolivia",
@@ -2543,7 +2543,7 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
                 st.markdown(
-                    "- **IoU (Intersección sobre Unión):** métrica de segmentación que mide cuánto coinciden el segmento de agua predicho por el modelo y el agua real etiquetada por expertos (*área compartida ÷ área total combinada*). Valores de 83%–89% indican un ajuste muy alto.\n"
+                    "- **IoU de la clase agua (Intersección sobre Unión):** métrica de evaluación espacial y de superposición que mide cuánto coincide la máscara de píxeles de agua predicha por el modelo con la referencia manual (*ground truth*), evaluando exclusivamente la superficie con agua (*área compartida ÷ área total combinada*, sin que el terreno seco infle el resultado). Valores de 83%–89% indican un ajuste muy alto.\n"
                     "- **Agua detectada (Recall):** porcentaje del agua real que el modelo logró identificar. Como *Recall < Precisión*, una zona sin marcar no garantiza terreno seco: los sensores ópticos no atraviesan las copas de los árboles ni techos, y la señal radar en banda C se atenúa bajo vegetación densa, pudiendo quedar agua oculta sin detectar.\n"
                     "- **Precisión:** porcentaje del área segmentada como agua que correspondía efectivamente a agua real (baja tasa de falsas alarmas)."
                 )
