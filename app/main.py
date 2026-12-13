@@ -360,6 +360,18 @@ def _prune_old_outputs(max_files: int = MAX_STORED_OUTPUT_FILES) -> None:
 
 _UNIFORM_POPOVER_CSS = """
 <style>
+.stMainBlockContainer,
+[data-testid="stMainBlockContainer"] {
+    padding-top: 0.55rem !important;
+    padding-bottom: 0.75rem !important;
+    padding-left: 0.95rem !important;
+    padding-right: 0.95rem !important;
+    max-width: 100% !important;
+}
+header[data-testid="stHeader"] {
+    height: 1.6rem !important;
+    background: transparent !important;
+}
 [data-testid="stPopoverBody"] {
     width: 390px !important;
     min-width: 390px !important;
@@ -1917,7 +1929,7 @@ def _render_map_workspace(
                 geo_target=geo_target,
                 active_polygon_geojson=active_poly,
             )
-            draw_out = st_folium(draw_map, height=520, width=None, key=f"gee_draw_map_{view_tag}")
+            draw_out = st_folium(draw_map, height=590, width=None, key=f"gee_draw_map_{view_tag}")
             last_drawn = (draw_out or {}).get("last_active_drawing")
             if (
                 last_drawn
@@ -1951,7 +1963,7 @@ def _render_map_workspace(
             )
             st_folium(
                 base_map,
-                height=545,
+                height=615,
                 width=None,
                 returned_objects=[],
                 key=f"base_explorer_map_{base_tag}",
@@ -2049,7 +2061,7 @@ def _render_map_workspace(
         show_lowland_buffer=show_lowland_buf,
         lowland_buffer_m=lowland_buf_m,
     )
-    st_folium(fmap, height=515, width=None, returned_objects=[], key=f"result_map_{res_tag}")
+    st_folium(fmap, height=590, width=None, returned_objects=[], key=f"result_map_{res_tag}")
 
     legend_parts = [
         f"**Opacidad:** {op_pick}",
@@ -2404,29 +2416,149 @@ def main() -> None:
 
     # ---------------- Main Workspace Views ----------------
     if active_view == "Modelos":
-        st.subheader("Modelos Entrenados y Registrados en SQLite (`data/flood.db`)")
-        trained_models = [m for m in models if m["name"] != OPTICAL_MODEL_NAME]
-        df_m = pd.DataFrame(trained_models)[
-            [
-                "name",
-                "family",
-                "config",
-                "threshold",
-                "val_iou",
-                "test_iou",
-                "test_f1",
-                "test_precision",
-                "test_recall",
-                "bolivia_iou",
-                "size_mb",
-            ]
-        ]
-        st.dataframe(df_m, width="stretch", hide_index=True)
+        st.subheader("Modelos Entrenados — Desempeño y Guía de Uso")
         st.caption(
-            "Baselines físicos de referencia (ignorando -1): "
-            "S1 Otsu (Valid 0.5056 | Test 0.5458 | Bolivia 0.6972) · "
-            "S2 MNDWI+Terreno (Bolivia 0.7050)."
+            "Entrenados sobre **Sen1Floods11** (*Bonafilia et al., 2020 — Cloud to Street*): "
+            "**446 escenas satelitales etiquetadas manualmente** de **11 inundaciones reales** "
+            "(252 entrenamiento · 89 validación · 90 prueba · **15 escenas en Bolivia reservadas aparte**)."
         )
+
+        family_labels = {
+            "rf": "Random Forest",
+            "lightgbm": "LightGBM",
+            "deeplabv3plus": "Red Neuronal (CNN)",
+        }
+        config_data_labels = {
+            "B": "S1 + S2 + Terreno",
+            "S2_only": "S2 + Terreno",
+            "A": "S1 + Terreno",
+            "S1_only": "Solo S1 (sin relieve)",
+        }
+        use_case_map = {
+            "rf_B": "Escena completa con cielo despejado (≤35% nubes)",
+            "rf_S2_only": "Solo imagen óptica S2 (ej. Zárate)",
+            "lightgbm_S2_only": "Ultrarrápido solo óptico (máx. Bolivia)",
+            "lightgbm_B": "Ultrarrápido multisensor (S1+S2+Terreno)",
+            "deeplabv3plus_B": "Red neuronal multisensor (contexto espacial)",
+            "deeplabv3plus_A": "Mejor opción bajo tormenta / nubes (solo radar)",
+            "rf_A": "Radar rápido bajo nubes en CPU liviano",
+            "lightgbm_A": "Radar ultrarrápido bajo nubes",
+            "lightgbm_S1_only": "Comparación de control sin relieve",
+        }
+
+        trained_models = [m for m in models if m["name"] != OPTICAL_MODEL_NAME]
+        summary_rows = []
+        for m in trained_models:
+            summary_rows.append(
+                {
+                    "Modelo": m["name"],
+                    "Tipo": family_labels.get(str(m.get("family")), str(m.get("family"))),
+                    "Datos": config_data_labels.get(str(m.get("config")), str(m.get("config"))),
+                    "Cuándo usarlo": use_case_map.get(str(m["name"]), "Uso general"),
+                    "IoU Test": round(float(m.get("test_iou") or 0.0) * 100.0, 1),
+                    "IoU Bolivia": round(float(m.get("bolivia_iou") or 0.0) * 100.0, 1),
+                    "Recall": round(float(m.get("test_recall") or 0.0) * 100.0, 1),
+                    "Precisión": round(float(m.get("test_precision") or 0.0) * 100.0, 1),
+                    "Peso": round(float(m.get("size_mb") or 0.0), 1),
+                }
+            )
+
+        st.dataframe(
+            pd.DataFrame(summary_rows),
+            width="stretch",
+            hide_index=True,
+            alt="Tabla comparativa de desempeño de los 9 modelos entrenados en prueba general y en Bolivia",
+            column_config={
+                "Modelo": st.column_config.TextColumn("Modelo", width="small"),
+                "Tipo": st.column_config.TextColumn("Tipo", width="small"),
+                "Datos": st.column_config.TextColumn("Datos", width="small"),
+                "Cuándo usarlo": st.column_config.TextColumn("Cuándo usarlo", width="medium"),
+                "IoU Test": st.column_config.ProgressColumn(
+                    "IoU Test",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    width="small",
+                    help="Acierto del mapa (IoU): superposición exacta entre agua predicha y real en las 90 escenas de prueba.",
+                ),
+                "IoU Bolivia": st.column_config.ProgressColumn(
+                    "IoU Bolivia",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    width="small",
+                    help="Evento no visto: desempeño sobre las 15 escenas de Bolivia que nunca se usaron al entrenar.",
+                ),
+                "Recall": st.column_config.ProgressColumn(
+                    "Recall",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    width="small",
+                    help="Agua detectada: porcentaje del agua real que el modelo logró encontrar.",
+                ),
+                "Precisión": st.column_config.ProgressColumn(
+                    "Precisión",
+                    min_value=0.0,
+                    max_value=100.0,
+                    format="%.1f%%",
+                    width="small",
+                    help="Cuando el modelo marca agua, qué porcentaje efectivamente era agua.",
+                ),
+                "Peso": st.column_config.NumberColumn("Peso", format="%.1f MB", width="small"),
+            },
+        )
+
+        g1, g2, g3 = st.columns(3, gap="small")
+        with g1, st.container(border=True):
+            st.markdown("**1. ¿Qué datos combinan los modelos?**")
+            st.markdown(
+                "- **Radar (Sentinel-1):** atraviesa nubes y opera de día o de noche; es el sensor clave durante tormentas, aunque la imagen tiene más ruido.\n"
+                "- **Óptico (Sentinel-2):** imagen en color e infrarrojo donde el agua se distingue con gran nitidez, pero necesita cielo despejado (≤35% nubes).\n"
+                "- **Terreno (DEM / Relieve):** modelo digital de elevación del suelo del que se derivan la pendiente y **HAND** (*altura vertical de cada punto sobre el cauce o arroyo más cercano*). Le indica al modelo dónde es físicamente esperable que el agua llegue o se estanque."
+            )
+        with g2, st.container(border=True):
+            st.markdown("**2. ¿Cómo leer los porcentajes?**")
+            st.markdown(
+                "- **Acierto mapa (IoU):** porcentaje de coincidencia exacta entre la mancha marcada por el modelo y el agua real etiquetada por expertos. Es la métrica más exigente en mapas (83–89% es un resultado alto).\n"
+                "- **Agua detectada (Recall):** de todo el agua real, qué fracción encontró el modelo. Como *Recall < Precisión*, la ausencia de marca no garantiza zona seca (puede haber agua oculta bajo árboles o techos).\n"
+                "- **Precisión:** confiabilidad de cada zona marcada como agua (baja tasa de falsas alarmas)."
+            )
+        with g3, st.container(border=True):
+            st.markdown("**3. ¿Por qué «Bolivia» figura aparte?**")
+            st.markdown(
+                "- Las 15 escenas de **Bolivia** quedaron **100% fuera del entrenamiento**: comprueban cómo responden los modelos ante una inundación y un país nunca vistos (como Zárate o Bahía Blanca).\n"
+                "- **Cielo despejado (con Sentinel-2):** los modelos de árboles (`rf_B`, `rf_S2_only`, `lightgbm_S2_only`) lideran en Bolivia (**83,4%–83,6%**) y pesan <8 MB. Cuando solo existe imagen óptica S2 (sin radar S1), la app habilita únicamente `rf_S2_only` y `lightgbm_S2_only`.\n"
+                "- **Tormenta / nubes (solo radar S1, sin S2):** el radar atraviesa las nubes y la red neuronal **`deeplabv3plus_A`** saca clara ventaja (**69,5% vs 56,6%**) porque analiza formas y contexto espacial, no píxeles aislados."
+            )
+
+        with st.expander("Ver detalle técnico completo (umbral, validación, F1 y baselines físicos)", expanded=False):
+            df_raw = pd.DataFrame(trained_models)[
+                [
+                    "name",
+                    "family",
+                    "config",
+                    "threshold",
+                    "val_iou",
+                    "test_iou",
+                    "test_f1",
+                    "test_precision",
+                    "test_recall",
+                    "bolivia_iou",
+                    "size_mb",
+                ]
+            ]
+            st.dataframe(
+                df_raw,
+                width="stretch",
+                hide_index=True,
+                alt="Métricas técnicas completas registradas en base de datos para todos los modelos",
+            )
+            st.caption(
+                "Baselines físicos de referencia (ignorando píxeles sin etiqueta -1): "
+                "S1 Otsu (Valid 0.5056 | Test 0.5458 | Bolivia 0.6972) · "
+                "S2 MNDWI+Terreno (Bolivia 0.7050)."
+            )
         return
 
     if active_view == "Historial":
@@ -2556,7 +2688,7 @@ def main() -> None:
     )
 
     if show_data and show_ai:
-        col_data, col_map, col_ai = st.columns([0.78, 2.22, 1.00], gap="small")
+        col_data, col_map, col_ai = st.columns([0.66, 2.38, 0.96], gap="small")
         with col_data, st.container(border=True):
             cfg_state = _render_data_panel(models, gee_ok=gee_ok)
         with col_map:
@@ -2570,7 +2702,7 @@ def main() -> None:
                 db_path=DEFAULT_DB_PATH,
             )
     elif show_data:
-        col_data, col_map = st.columns([0.78, 3.22], gap="small")
+        col_data, col_map = st.columns([0.66, 3.34], gap="small")
         with col_data, st.container(border=True):
             cfg_state = _render_data_panel(models, gee_ok=gee_ok)
         with col_map:

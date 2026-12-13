@@ -15,3 +15,5 @@ showErrorDetails = "type"
 [theme]
 base = "dark"
 primaryColor = "#00B4FF"
+paddingTop = "0"
+paddingBottom = "0.75rem"
