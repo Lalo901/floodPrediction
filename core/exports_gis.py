@@ -1656,13 +1656,12 @@ def build_geopdf_map(
     m1_sensors = _CONFIG_SENSOR_LABELS.get(m1_cfg, m1_cfg or "SAR")
     m1_thr = res["model_row"].get("threshold")
 
-    # Sensor product provenance for cartographic footer
-    src_kind = getattr(sc, "source", "offline")
+    # Sensor product provenance for cartographic footer (both Sen1Floods11 and GEE S2_HARMONIZED are L1C)
     src_parts: list[str] = []
     if sc.s1 is not None and bool(np.any(np.isfinite(sc.s1))):
         src_parts.append("Sentinel-1 GRD")
     if sc.s2 is not None:
-        src_parts.append("Sentinel-2 L2A" if src_kind in ("gee", "gee_s2") else "Sentinel-2 L1C")
+        src_parts.append("Sentinel-2 L1C")
     if not src_parts:
         src_parts.append("GeoTIFF")
     sources_text = " · ".join(src_parts)

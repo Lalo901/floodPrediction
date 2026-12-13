@@ -1216,8 +1216,19 @@ def _render_data_panel(
             s1_s2_lag_days=lag,
         )
 
+    is_s2_only_scene = (
+        selected_scene is not None
+        and selected_scene.s1 is None
+        and selected_scene.s2 is not None
+    )
     eligible_models = []
     for m in models:
+        if m["name"] == OPTICAL_MODEL_NAME:
+            continue
+        if is_s2_only_scene:
+            if m["config"] == "S2_only":
+                eligible_models.append(m)
+            continue
         if m["config"] == "S2_only":
             continue
         if m["config"] == "B" and selected_scene is not None and not config_b_ok:
@@ -1226,7 +1237,7 @@ def _render_data_panel(
             continue
         eligible_models.append(m)
 
-    if selected_scene is not None and not config_b_ok:
+    if selected_scene is not None and not is_s2_only_scene and not config_b_ok:
         st.warning(f"Config B bloqueada: {config_b_reason}")
 
     if not eligible_models:
@@ -1918,11 +1929,16 @@ def _render_map_workspace(
             width="stretch",
         )
 
-        if sc.source in ("gee", "upload"):
+        if sc.source in ("gee", "gee_s2", "upload"):
             st.divider()
-            save_name = st.text_input("Nombre del stack offline", value=sc.scene_id)
+            save_name = st.text_input(
+                "Nombre del stack offline (Split demo)",
+                value=sc.scene_id,
+                placeholder="ej. Zarate_2025-05-22 o BahiaBlanca_2025-03-10",
+            )
             if st.button("Guardar recorte en data/stacks/", width="stretch"):
                 saved_stem = save_scene_as_demo_stack(sc, stack_name=save_name)
+                _cached_load_offline_scene.clear()
                 st.success(f"Guardado como `{saved_stem}` (disponible en Offline -> Split `demo`).")
 
 

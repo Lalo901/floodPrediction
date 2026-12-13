@@ -89,11 +89,15 @@ def list_offline_chips(split: str = "bolivia") -> list[dict[str, str]]:
     if split == "demo" or not HAND_DIR.exists():
         if not DEMO_STACKS_DIR.exists():
             return []
-        items = []
-        for p in sorted(DEMO_STACKS_DIR.glob("*_S1Hand.tif")):
-            stem = p.name.replace("_S1Hand.tif", "")
-            items.append({"stem": stem, "event": stem.split("_")[0], "split": "demo"})
-        return items
+        stems: set[str] = set()
+        for p in DEMO_STACKS_DIR.glob("*_S1Hand.tif"):
+            stems.add(p.name.replace("_S1Hand.tif", ""))
+        for p in DEMO_STACKS_DIR.glob("*_S2Hand.tif"):
+            stems.add(p.name.replace("_S2Hand.tif", ""))
+        return [
+            {"stem": stem, "event": stem.split("_")[0], "split": "demo"}
+            for stem in sorted(stems)
+        ]
 
     csv_map = {
         "bolivia": SPLITS_DIR / "flood_bolivia_data.csv",
@@ -128,21 +132,30 @@ def _find_offline_file(subdir: str, filename: str, derived: bool = False) -> Pat
 
 
 def load_offline_scene(stem: str, db_path: Path | str = DEFAULT_DB_PATH) -> SceneBundle:
-    """Load an aligned Sen1Floods11 HandLabeled chip (or demo stack) as a SceneBundle."""
+    """Load an aligned Sen1Floods11 HandLabeled chip (or demo stack, including S2-only) as a SceneBundle."""
+    import json
+
     s1_path = _find_offline_file("S1Hand", f"{stem}_S1Hand.tif")
-    if s1_path is None:
-        raise FileNotFoundError(f"S1Hand chip not found for stem: {stem}")
-
-    with rasterio.open(s1_path) as src:
-        s1 = src.read().astype(np.float32)
-        profile = src.profile.copy()
-        bounds_wgs84 = _bounds_to_wgs84(src.bounds, src.crs)
-
     s2_path = _find_offline_file("S2Hand", f"{stem}_S2Hand.tif")
+    if s1_path is None and s2_path is None:
+        raise FileNotFoundError(f"Offline chip not found for stem: {stem}")
+
+    s1 = None
+    profile: dict[str, Any] = {}
+    bounds_wgs84: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    if s1_path is not None:
+        with rasterio.open(s1_path) as src:
+            s1 = src.read().astype(np.float32)
+            profile = src.profile.copy()
+            bounds_wgs84 = _bounds_to_wgs84(src.bounds, src.crs)
+
     s2 = None
     if s2_path is not None:
         with rasterio.open(s2_path) as src:
             s2 = src.read()
+            if not profile:
+                profile = src.profile.copy()
+                bounds_wgs84 = _bounds_to_wgs84(src.bounds, src.crs)
 
     terrain_path = _find_offline_file("", f"{stem}_TerrainHand.tif", derived=True)
     terrain = None
@@ -178,10 +191,18 @@ def load_offline_scene(stem: str, db_path: Path | str = DEFAULT_DB_PATH) -> Scen
     db_event_name = EVENT_PREFIX_TO_DB_NAME.get(event_prefix, event_prefix)
     ev_meta = next((e for e in list_events(db_path) if e["name"] == db_event_name), None)
 
+    demo_meta: dict[str, Any] = {}
+    meta_path = DEMO_STACKS_DIR / f"{stem}_meta.json"
+    if meta_path.is_file():
+        try:
+            demo_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            demo_meta = {}
+
     return SceneBundle(
         scene_id=stem,
         source="offline",
-        event_name=event_prefix,
+        event_name=str(demo_meta.get("event_name") or event_prefix),
         event_id=int(ev_meta["id"]) if ev_meta else None,
         s1=s1,
         s2=s2,
@@ -190,15 +211,17 @@ def load_offline_scene(stem: str, db_path: Path | str = DEFAULT_DB_PATH) -> Scen
         label=label,
         profile=profile,
         bounds_wgs84=bounds_wgs84,
-        s1_date=ev_meta["s1_date"] if ev_meta else None,
-        s2_date=ev_meta["s2_date"] if ev_meta else None,
-        orbit=ev_meta["orbit"] if ev_meta else None,
-        cloud_pct=None,  # Sen1Floods11 S2Hand does not store per-chip cloud %
+        s1_date=demo_meta.get("s1_date") or (ev_meta["s1_date"] if ev_meta else None),
+        s2_date=demo_meta.get("s2_date") or (ev_meta["s2_date"] if ev_meta else None),
+        orbit=demo_meta.get("orbit") or (ev_meta["orbit"] if ev_meta else None),
+        cloud_pct=demo_meta.get("cloud_pct"),
     )
 
 
 def save_scene_as_demo_stack(scene: SceneBundle, stack_name: str | None = None) -> str:
-    """Persist a SceneBundle (S1, optional S2 & Terrain) into `data/stacks/` for offline demo reuse."""
+    """Persist a SceneBundle (S1, S2, Terrain, JRC/MERIT water & metadata) into `data/stacks/` for offline demo reuse."""
+    import json
+
     stem = sanitize_scene_id(stack_name or scene.scene_id)
     DEMO_STACKS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -224,6 +247,21 @@ def save_scene_as_demo_stack(scene: SceneBundle, stack_name: str | None = None) 
         s2_prof.update(count=scene.s2.shape[0], dtype="float32")
         with rasterio.open(DEMO_STACKS_DIR / f"{stem}_S2Hand.tif", "w", **s2_prof) as dst:
             dst.write(scene.s2.astype(np.float32))
+
+    if scene.perm_water is not None:
+        p_prof = base_prof.copy()
+        p_prof.update(count=1, dtype="uint8")
+        with rasterio.open(DEMO_STACKS_DIR / f"{stem}_JRCWaterHand.tif", "w", **p_prof) as dst:
+            dst.write((scene.perm_water > 0).astype(np.uint8), 1)
+
+    meta = {
+        "event_name": scene.event_name,
+        "s1_date": scene.s1_date,
+        "s2_date": scene.s2_date,
+        "orbit": scene.orbit,
+        "cloud_pct": scene.cloud_pct,
+    }
+    (DEMO_STACKS_DIR / f"{stem}_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     return stem
 

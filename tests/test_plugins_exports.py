@@ -966,5 +966,49 @@ def test_reverse_geocode_guards_oversized_rural_municipality(monkeypatch) -> Non
     assert geocoding.reverse_geocode_place(-34.10, -59.02) == "Zárate, Buenos Aires, Argentina"
 
 
+def test_save_and_reload_s2_only_demo_stack_roundtrip(tmp_path, monkeypatch) -> None:
+    import numpy as np
+    from rasterio.transform import from_bounds
+
+    import core.data as core_data
+
+    monkeypatch.setattr(core_data, "DEMO_STACKS_DIR", tmp_path / "stacks")
+    h, w = 24, 24
+    bounds = (-59.05, -34.15, -58.95, -34.08)
+    tf = from_bounds(*bounds, w, h)
+    prof = {"crs": "EPSG:4326", "transform": tf, "width": w, "height": h}
+    s2 = np.full((6, h, w), 1400.0, dtype=np.float32)
+    terrain = np.ones((4, h, w), dtype=np.float32)
+    perm = np.zeros((h, w), dtype=np.uint8)
+    perm[0:4, 0:4] = 1
+
+    bundle = core_data.SceneBundle(
+        scene_id="gee_s2_2025-05-22",
+        source="gee_s2",
+        event_name="Zárate",
+        s1=None,
+        s2=s2,
+        terrain=terrain,
+        perm_water=perm,
+        profile=prof,
+        bounds_wgs84=bounds,
+        s2_date="2025-05-22",
+        cloud_pct=0.0,
+    )
+    saved = core_data.save_scene_as_demo_stack(bundle, stack_name="Zarate_2025-05-22")
+    assert saved == "Zarate_2025-05-22"
+
+    chips = core_data.list_offline_chips("demo")
+    assert any(c["stem"] == "Zarate_2025-05-22" for c in chips)
+
+    reloaded = core_data.load_offline_scene("Zarate_2025-05-22")
+    assert reloaded.s1 is None
+    assert reloaded.s2 is not None and reloaded.s2.shape == (6, h, w)
+    assert reloaded.s2_date == "2025-05-22"
+    assert reloaded.cloud_pct == 0.0
+    assert reloaded.perm_water is not None and int(reloaded.perm_water.sum()) > 0
+
+
+
 
 
