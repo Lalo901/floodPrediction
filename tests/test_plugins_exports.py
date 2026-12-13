@@ -916,7 +916,10 @@ def test_geopdf_audit_fixes_representative_point_utm_and_demo_validation_block()
         dpi=150,
     )
     for blob in (pdf_demo, pdf_real):
-        assert blob.startswith(b"%PDF-") and b"/VP" in blob and b"/GCS" in blob
+        assert blob.startswith(b"%PDF-") and b"/VP" in blob and b"/GCS" in blob and b"/GPTS" in blob
+        assert b"/OCGs" in blob and b"/UserProperties" in blob
+        assert b"OGR_STYLE" not in blob
+        assert b"area_ha" in blob and b"prob_media_pct" in blob
     assert pdf_demo != pdf_real
 
     # 4. True sexagesimal DMS graticule ticks & formatting (no decimal-degree confusion)

@@ -326,7 +326,7 @@ def render_tools_popover_content(
 
     st.divider()
 
-    st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
+    st.markdown("**Imprimir / Exportar GeoPDF multicapa (EPSG:4326)**")
     render_geopdf_export_section(res=res, res2=res2, key_prefix="tools")
 
     st.divider()

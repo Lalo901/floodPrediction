@@ -1708,7 +1708,8 @@ def _render_map_workspace(
         render_references_popover_content(res=res, res2=res2)
 
     with ctrl_pdf.popover("GeoPDF", width="stretch"):
-        st.markdown("**Imprimir / Exportar GeoPDF (EPSG:4326)**")
+        st.markdown("**Imprimir / Exportar GeoPDF multicapa (EPSG:4326)**")
+        st.caption("Capas activables (/OCGs) + polígonos vectoriales con atributos (área, prob. y coords) para QGIS y Adobe Reader.")
         render_geopdf_export_section(res=res, res2=res2, key_prefix="mapbar")
 
     focus_key = (

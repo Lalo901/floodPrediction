@@ -1161,6 +1161,104 @@ def _render_geopdf_legend_png(
     plt.close(fig)
 
 
+def _load_gdal_cdll() -> Any:
+    """Return the already-bundled GDAL shared library used by `rasterio` (zero extra dependencies)."""
+    import ctypes
+    import glob
+    from pathlib import Path
+
+    import rasterio
+
+    rio_dir = Path(rasterio.__file__).resolve().parent
+    for pattern in (
+        str(rio_dir.parent / "rasterio.libs" / "*gdal*.so*"),
+        str(rio_dir / ".dylibs" / "*gdal*.dylib"),
+    ):
+        for lib_path in sorted(glob.glob(pattern)):
+            return ctypes.CDLL(lib_path)
+    return ctypes.CDLL(None)
+
+
+def _create_geopdf_from_composition(xml_path: Any, out_pdf: Any) -> None:
+    """Invoke GDAL's native PDF driver `COMPOSITION_FILE` builder (ISO 32000 + OCG layers + vector attributes)."""
+    import ctypes
+
+    import rasterio
+
+    gdal = _load_gdal_cdll()
+    gdal.GDALGetDriverByName.argtypes = [ctypes.c_char_p]
+    gdal.GDALGetDriverByName.restype = ctypes.c_void_p
+    gdal.GDALCreate.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    gdal.GDALCreate.restype = ctypes.c_void_p
+    gdal.GDALClose.argtypes = [ctypes.c_void_p]
+    gdal.CSLSetNameValue.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    gdal.CSLSetNameValue.restype = ctypes.c_void_p
+    gdal.CSLDestroy.argtypes = [ctypes.c_void_p]
+
+    with rasterio.Env():
+        drv = gdal.GDALGetDriverByName(b"PDF")
+        if not drv:
+            raise RuntimeError("Driver GDAL PDF no disponible en este entorno.")
+        opts = gdal.CSLSetNameValue(None, b"COMPOSITION_FILE", str(xml_path).encode("utf-8"))
+        opts = gdal.CSLSetNameValue(opts, b"COMPRESS", b"DEFLATE")
+        dst = None
+        try:
+            dst = gdal.GDALCreate(drv, str(out_pdf).encode("utf-8"), 0, 0, 0, 0, opts)
+            if not dst:
+                raise RuntimeError("GDAL no pudo generar el GeoPDF multicapa desde COMPOSITION_FILE.")
+        finally:
+            if opts:
+                gdal.CSLDestroy(opts)
+            if dst:
+                gdal.GDALClose(dst)
+
+
+def _write_rgba_geotiff(
+    rgba_arr: Any,
+    bounds_wgs84: tuple[float, float, float, float],
+    out_path: Any,
+    *,
+    alpha_scale: float = 1.0,
+) -> None:
+    """Write a compact LZW-compressed 4-band RGBA GeoTIFF in EPSG:4326 for a toggleable PDF layer."""
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    arr = np.asarray(rgba_arr, dtype=np.uint8).copy()
+    if alpha_scale < 0.999:
+        arr[:, :, 3] = np.clip(np.round(arr[:, :, 3].astype(np.float32) * float(alpha_scale)), 0, 255).astype(np.uint8)
+    h, w = arr.shape[:2]
+    tf = from_bounds(*bounds_wgs84, w, h)
+    with rasterio.open(
+        out_path,
+        "w",
+        driver="GTiff",
+        height=h,
+        width=w,
+        count=4,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=tf,
+        compress="LZW",
+    ) as dst:
+        dst.write(np.transpose(arr, (2, 0, 1)))
+
+
+def _xml_esc(text: str) -> str:
+    from xml.sax.saxutils import escape
+
+    return escape(str(text), {'"': "&quot;", "'": "&apos;"})
+
+
 def build_geopdf_map(
     res: dict[str, Any],
     *,
@@ -1174,20 +1272,19 @@ def build_geopdf_map(
     dpi: int = 300,
     buffer_m: int | None = None,
 ) -> bytes:
-    """Export a print-ready ISO 32000 Georeferenced GeoPDF (`.pdf`) at 300 DPI (default) or 150 DPI:
-    - Surrounding Esri World Imagery context (flagged as reference date != event)
-    - Partial-swath 'Sin datos' shading + 'Huella de datos válidos' boundary when coverage < 95%
-    - Internal cartographic North rose, 4-edge Lat/Lon graticule collar, exact scale bar & dynamic UTM metadata
+    """Export a true multi-layer ISO 32000 Georeferenced GeoPDF (`.pdf`) at 300 DPI (default) or 150 DPI:
+    - Independent toggleable PDF layers (`/OCGs`) for basemap, terrain/indices, permanent water, water vectors, footprint & top-5 markers
+    - Real vector geometries with clickable attributes (`/UserProperties`: sector, area_ha, prob_media_pct, modelo, lat, lon)
+    - Single displayed CRS (`EPSG:4326 · WGS 84`), true sexagesimal DMS graticule collar, internal North rose & exact scale bar
     - Compact validation table (IoU, Precision, Recall, F1, TP/FP/FN/TN) strictly in demo mode (`live_metrics != None`)."""
     import math
     import tempfile
     from pathlib import Path
 
+    import geopandas as gpd
     import numpy as np
-    import rasterio
     from PIL import Image, ImageDraw
-    from rasterio.shutil import copy as rio_copy
-    from rasterio.transform import Affine
+    from shapely.geometry import LineString, Point, box
     from shapely.geometry import shape as shapely_shape
 
     from app.layers import (
@@ -1215,8 +1312,9 @@ def build_geopdf_map(
     op = max(0.30, min(float(mask_opacity), 1.0))
     dpi_val = 300 if int(dpi) >= 250 else 150
     scale = dpi_val / 150.0
+    pt_per_px = 72.0 / float(dpi_val)
 
-    # Estimate dynamic UTM CRS & ground resolution
+    # Internal UTM info (kept for area/resolution accuracy; map output displays single CRS EPSG:4326)
     utm_crs = summary.get("utm_crs")
     utm_zone = summary.get("utm_zone")
     if not utm_crs:
@@ -1236,6 +1334,7 @@ def build_geopdf_map(
     fe = min(179.99, re_ + margin * lon_span)
     fs = max(-85.0, rs - margin * lat_span)
     fn = min(85.0, rn + margin * lat_span)
+    frame_box = box(fw, fs, fe, fn)
 
     # True ground aspect ratio (accounting for cos(lat)) scaled cleanly to 150 or 300 DPI
     lat_mid = 0.5 * (fs + fn)
@@ -1249,280 +1348,7 @@ def build_geopdf_map(
         out_h = round(720 * scale)
         out_w = max(round(500 * scale), round(out_h * aspect))
 
-    # 1. Surrounding satellite basemap (Esri World Imagery) or clean light neutral fallback
-    basemap_img = (
-        _fetch_esri_basemap_wgs84(fw, fs, fe, fn, out_w, out_h)
-        if include_basemap
-        else None
-    )
-    has_basemap = basemap_img is not None
-    if has_basemap:
-        map_rgb = np.asarray(basemap_img, dtype=np.uint8).copy()
-    else:
-        map_rgb = np.full((out_h, out_w, 3), (226, 232, 240), dtype=np.uint8)
-
-    # Exact chip/ROI pixel box inside expanded map frame
-    roi_x0 = max(0, round((rw - fw) / (fe - fw) * out_w))
-    roi_x1 = min(out_w, round((re_ - fw) / (fe - fw) * out_w))
-    roi_y0 = max(0, round((fn - rn) / (fn - fs) * out_h))
-    roi_y1 = min(out_h, round((fn - rs) / (fn - fs) * out_h))
-    roi_w = max(4, roi_x1 - roi_x0)
-    roi_h = max(4, roi_y1 - roi_y0)
-
-    def _paste_roi_layer(rgba_arr: np.ndarray, opacity_scale: float = 1.0, nearest: bool = False) -> None:
-        resample = Image.Resampling.NEAREST if nearest else Image.Resampling.BILINEAR
-        ov_img = Image.fromarray(rgba_arr, mode="RGBA").resize((roi_w, roi_h), resample)
-        ov_arr = np.asarray(ov_img, dtype=np.uint8)
-        sub = map_rgb[roi_y0:roi_y1, roi_x0:roi_x1]
-        map_rgb[roi_y0:roi_y1, roi_x0:roi_x1] = _alpha_composite_rgb(sub, ov_arr, opacity_scale)
-
-    legend_entries: list[dict[str, Any]] = []
-    extra_kpis: list[str] = []
-
-    # 1b. If chip has partial swath coverage (e.g. Bolivia_103757), subtly shade & hatch the `~valid_mask` zone inside chip bbox
-    nodata_center_px: tuple[int, int] | None = None
-    if is_partial_footprint:
-        nodata_small = (~valid_mask.astype(bool)).astype(np.uint8) * 255
-        nodata_roi = (
-            np.asarray(Image.fromarray(nodata_small, mode="L").resize((roi_w, roi_h), Image.Resampling.NEAREST)) > 127
-        )
-        if np.any(nodata_roi):
-            yy, xx = np.indices((roi_h, roi_w))
-            stripe_period = max(8, round(10 * scale))
-            stripe_w = max(1, round(1.5 * scale))
-            stripe = ((xx + yy) % stripe_period) < stripe_w
-            nd_rgba = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
-            nd_rgba[nodata_roi] = (148, 163, 184, 72)
-            nd_rgba[nodata_roi & stripe] = (241, 245, 249, 118)
-            sub = map_rgb[roi_y0:roi_y1, roi_x0:roi_x1]
-            map_rgb[roi_y0:roi_y1, roi_x0:roi_x1] = _alpha_composite_rgb(sub, nd_rgba, 1.0)
-            ys_nd, xs_nd = np.nonzero(nodata_roi)
-            nodata_center_px = (roi_x0 + int(np.median(xs_nd)), roi_y0 + int(np.median(ys_nd)))
-
-    if show_roi_outline:
-        footprint_lbl = (
-            "Huella de datos S1 válidos"
-            if (is_partial_footprint and sc.s1 is not None)
-            else ("Huella de datos válidos" if is_partial_footprint else "Polígono analizado (AOI)")
-        )
-        legend_entries.append(
-            {"kind": "box", "color": "none", "edge": "#D97706", "ls": "--", "lw": 1.3, "label": footprint_lbl}
-        )
-    if is_partial_footprint and nodata_center_px is not None:
-        legend_entries.append(
-            {"kind": "box", "color": "#CBD5E1", "edge": "#64748B", "hatch": "///", "lw": 0.9, "label": "Sin datos (fuera de huella)"}
-        )
-
-    # 2. Optional ROI base imagery layers (clipped strictly to valid_mask)
-    if "s2_rgb" in active_layers and sc.s2 is not None:
-        _paste_roi_layer(render_s2_rgb_rgba(sc.s2, valid_mask=valid_mask), 1.0)
-        legend_entries.append({"kind": "box", "color": "#4B7A47", "label": "Sentinel-2 RGB Natural"})
-    if "s1_sar" in active_layers and sc.s1 is not None and np.any(np.isfinite(sc.s1)):
-        _paste_roi_layer(render_s1_rgba(sc.s1, valid_mask=valid_mask), 0.92)
-        legend_entries.append(
-            {"kind": "gradient", "colors": ["#111827", "#6B7280", "#F9FAFB"], "label": "S1 SAR (Oscuro=agua · Claro=urbano)"}
-        )
-
-    # 3. Spectral indices & terrain (synced 1:1 with matplotlib colormaps in app/layers.py)
-    if "mndwi" in active_layers and sc.s2 is not None:
-        _paste_roi_layer(render_water_index_rgba(sc.s2, index="mndwi", valid_mask=valid_mask), 0.80)
-        legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "MNDWI (-0.5 seco -> +0.5 agua)"}
-        )
-    if "ndwi" in active_layers and sc.s2 is not None:
-        _paste_roi_layer(render_water_index_rgba(sc.s2, index="ndwi", valid_mask=valid_mask), 0.80)
-        legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "NDWI (-0.5 seco -> +0.5 agua)"}
-        )
-    if "hand" in active_layers and sc.terrain is not None:
-        _paste_roi_layer(render_hand_rgba(sc.terrain, valid_mask=valid_mask), 0.72)
-        legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("hand"), "label": "HAND (0 m drenaje -> >=25 m)"}
-        )
-    if "low_hand" in active_layers and sc.terrain is not None:
-        _paste_roi_layer(render_low_hand_rgba(sc.terrain, valid_mask=valid_mask), 0.70, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#6366F1", "label": "Zonas bajas (HAND <= 2 m)"})
-    if "slope" in active_layers and sc.terrain is not None:
-        _paste_roi_layer(render_slope_rgba(sc.terrain, valid_mask=valid_mask), 0.72)
-        legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("slope"), "label": "Pendiente (0° plano -> >=20°)"}
-        )
-
-    # 4. Optional Topographic Lowland Buffer (Option A: Buffer UTM + HAND <= 2 m)
-    lowland_rings: list[list[tuple[float, float]]] = []
-    if "lowland_buffer" in active_layers and buffer_m and int(buffer_m) > 0:
-        buf_bytes, buf_ha, buf_is_topo = build_lowland_buffer_geojson(
-            getattr(res["post"], "flood_gdf", None),
-            buffer_m=float(buffer_m),
-            terrain=sc.terrain,
-            profile=sc_profile,
-            valid_mask=valid_mask,
-            flood_mask=res["post"].flood_mask,
-            perm_water_mask=res["post"].perm_water_mask,
-        )
-        buf_fc = json.loads(buf_bytes.decode("utf-8"))
-        buf_geoms = [shapely_shape(f["geometry"]) for f in buf_fc.get("features", []) if f.get("geometry")]
-        if buf_geoms:
-            from rasterio.features import rasterize
-            from rasterio.transform import from_bounds as rio_from_bounds
-
-            frame_tf = rio_from_bounds(fw, fs, fe, fn, out_w, out_h)
-            buf_mask_frame = rasterize(
-                [(g, 1) for g in buf_geoms],
-                out_shape=(out_h, out_w),
-                transform=frame_tf,
-                fill=0,
-                dtype="uint8",
-            )
-            buf_rgba = render_mask_rgba(buf_mask_frame, rgb=(245, 158, 11), alpha=125)
-            map_rgb = _alpha_composite_rgb(map_rgb, buf_rgba, op)
-            for g in buf_geoms:
-                parts = list(g.geoms) if hasattr(g, "geoms") else [g]
-                for part in parts:
-                    if hasattr(part, "exterior"):
-                        lowland_rings.append([(float(x), float(y)) for x, y in part.exterior.coords])
-
-        buf_lbl = (
-            f"Franja cota baja (+{int(buffer_m)}m · HAND<=2m)"
-            if buf_is_topo
-            else f"Perímetro UTM (+{int(buffer_m)}m · sin HAND)"
-        )
-        legend_entries.append({"kind": "box", "color": "#FCD34D", "edge": "#D97706", "ls": "--", "lw": 1.1, "label": buf_lbl})
-        extra_kpis.append(f"Franja cota baja (+{int(buffer_m)} m): {buf_ha:,.1f} ha")
-
-    # 5. Water / flood masks & validation layers
-    perm_mask = res["post"].perm_water_mask
-    if "perm_water" in active_layers and perm_mask is not None and perm_mask.any():
-        _paste_roi_layer(render_mask_rgba(perm_mask, rgb=PERM_WATER_RGB, alpha=220), op, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#0F3D91", "label": "Agua permanente (JRC 30m + MERIT 90m)"})
-
-    m1_name = res["model_row"]["name"]
-    m1_cfg = str(res["model_row"].get("config") or "")
-    m1_sensors = _CONFIG_SENSOR_LABELS.get(m1_cfg, m1_cfg or "SAR")
-    m1_thr = res["model_row"].get("threshold")
-    if "flood_m1" in active_layers:
-        _paste_roi_layer(render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=220), op, nearest=True)
-        legend_entries.append(
-            {"kind": "box", "color": "#00B4FF", "edge": "#0369A1", "label": f"Agua detectada no perm. ({m1_name})"}
-        )
-
-    if "proba" in active_layers:
-        _paste_roi_layer(render_probability_rgba(res["proba"], valid_mask), op)
-        legend_entries.append(
-            {"kind": "gradient", "colors": cmap_hex_stops("proba"), "label": "Prob. del modelo (0,25 -> >=0,80)"}
-        )
-
-    if "flood_m2" in active_layers and res2 is not None:
-        m2_name = res2["model_row"]["name"]
-        _paste_roi_layer(render_mask_rgba(res2["post"].flood_mask, rgb=MODEL2_WATER_RGB, alpha=210), op, nearest=True)
-        legend_entries.append({"kind": "box", "color": "#A855F7", "label": f"Agua detectada ({m2_name})"})
-
-    if "comparison" in active_layers and res2 is not None:
-        _paste_roi_layer(
-            render_comparison_rgba(res["post"].flood_mask, res2["post"].flood_mask, valid_mask), op, nearest=True
-        )
-        legend_entries.append({"kind": "box", "color": "#008CFF", "label": "Consenso (M1 y M2)"})
-        legend_entries.append({"kind": "box", "color": "#F97316", "label": f"Solo {m1_name}"})
-        legend_entries.append({"kind": "box", "color": "#D946EF", "label": f"Solo {res2['model_row']['name']}"})
-
-    if "error_map" in active_layers and sc.label is not None:
-        _paste_roi_layer(
-            render_error_map_rgba(sc.label, res["post"].raw_water_mask, valid_mask), op, nearest=True
-        )
-        legend_entries.append({"kind": "box", "color": "#008CFF", "label": "TP (Acierto agua)"})
-        legend_entries.append({"kind": "box", "color": "#F97316", "label": "FP (Exceso / falso pos.)"})
-        legend_entries.append({"kind": "box", "color": "#D946EF", "label": "FN (Omisión / falso neg.)"})
-
-    if has_basemap:
-        legend_entries.append(
-            {"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Base satelital contexto (Esri · fecha ≠ evento)"}
-        )
-
-    # Subtle internal graticule ticks/hairlines on the map viewport (pixel-center exact)
-    lon_ticks, lon_step = _nice_graticule_ticks(fw, fe, target_n=4)
-    lat_ticks, lat_step = _nice_graticule_ticks(fs, fn, target_n=4)
-
-    pil_map = Image.fromarray(map_rgb, mode="RGB").convert("RGBA")
-    grid_overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-    grid_draw = ImageDraw.Draw(grid_overlay)
-
-    def _wgs84_to_px(lon: float, lat: float) -> tuple[float, float]:
-        px = (lon - fw) / max(fe - fw, 1e-9) * out_w - 0.5
-        py = (fn - lat) / max(fn - fs, 1e-9) * out_h - 0.5
-        return px, py
-
-    hair_color = (255, 255, 255, 70) if has_basemap else (71, 85, 105, 65)
-    grid_w = max(1, round(scale))
-    for lon in lon_ticks:
-        gx, _ = _wgs84_to_px(lon, lat_mid)
-        grid_draw.line([(gx, 0), (gx, out_h - 1)], fill=hair_color, width=grid_w)
-    for lat in lat_ticks:
-        _, gy = _wgs84_to_px(0.5 * (fw + fe), lat)
-        grid_draw.line([(0, gy), (out_w - 1, gy)], fill=hair_color, width=grid_w)
-    pil_map = Image.alpha_composite(pil_map, grid_overlay).convert("RGB")
-
-    draw = ImageDraw.Draw(pil_map)
-    line_w = max(2, round(2 * scale))
-
-    # Crisp thin chip bbox frame when showing partial swath coverage
-    if is_partial_footprint:
-        draw.rectangle((roi_x0, roi_y0, roi_x1, roi_y1), outline=(226, 232, 240), width=max(1, round(1.2 * scale)))
-
-    # Draw dashed outline of lowland buffer if present
-    for ring in lowland_rings:
-        pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
-        _draw_dashed_polyline(
-            draw,
-            pts,
-            color=(217, 119, 6),
-            halo_color=(255, 255, 255),
-            width=max(1, round(1.4 * scale)),
-            dash_px=6.0 * scale,
-            gap_px=4.0 * scale,
-        )
-
-    # 6. Draw dashed valid-footprint / AOI polygon boundary over the map
-    if show_roi_outline:
-        for ring in _extract_roi_outline_wgs84(sc, valid_mask):
-            pts = [_wgs84_to_px(lon, lat) for lon, lat in ring]
-            _draw_dashed_polyline(
-                draw,
-                pts,
-                color=(217, 119, 6),
-                halo_color=(255, 255, 255),
-                width=line_w,
-                dash_px=9.0 * scale,
-                gap_px=5.0 * scale,
-            )
-
-    # 7. Draw 5 Largest Water Bodies markers (strictly interior representative points)
-    if "hotspots" in active_layers and summary.get("hotspots"):
-        r = max(7, round(8 * scale))
-        for hs in summary["hotspots"][:5]:
-            px_x, px_y = _wgs84_to_px(hs["lon"], hs["lat"])
-            draw.ellipse(
-                (round(px_x) - r, round(px_y) - r, round(px_x) + r, round(px_y) + r),
-                fill=(255, 87, 34),
-                outline=(255, 255, 255),
-                width=line_w,
-            )
-        legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "5 mayores cuerpos de agua"})
-
-    # 8. Composite internal cartographic North rose & optional "Sin datos" badge on the map viewport
-    north_sz = round(58 * scale)
-    north_margin = round(12 * scale)
-    north_badge = _render_north_arrow_badge(north_sz, dpi_val)
-    pil_map_rgba = pil_map.convert("RGBA")
-    pil_map_rgba.alpha_composite(north_badge, (out_w - north_sz - north_margin, north_margin))
-    if is_partial_footprint and nodata_center_px is not None:
-        nd_w, nd_h = round(96 * scale), round(26 * scale)
-        nd_badge = _render_nodata_badge(nd_w, nd_h, dpi_val)
-        nx = max(roi_x0 + 4, min(roi_x1 - nd_w - 4, nodata_center_px[0] - nd_w // 2))
-        ny = max(roi_y0 + 4, min(roi_y1 - nd_h - 4, nodata_center_px[1] - nd_h // 2))
-        pil_map_rgba.alpha_composite(nd_badge, (nx, ny))
-    pil_map = pil_map_rgba.convert("RGB")
-
-    # 9. Assemble print-ready light cartographic sheet (300 or 150 DPI) with exact EPSG:4326 Affine + NEATLINE
+    # Page layout geometry in pixels & PDF points (origin bottom-left for PDF composition)
     pad = round(28 * scale)
     hdr_h = round(106 * scale)
     ftr_h = round(58 * scale)
@@ -1535,7 +1361,6 @@ def build_geopdf_map(
 
     frame_w = collar_l + out_w + collar_r
     frame_h = collar_t + out_h + collar_b
-
     page_w = pad + frame_w + gap + leg_w + pad
     page_h = pad + hdr_h + gap + frame_h + gap + ftr_h + pad
     frame_x0 = pad
@@ -1544,7 +1369,35 @@ def build_geopdf_map(
     map_y0 = frame_y0 + collar_t
     sidebar_h = frame_h + gap + ftr_h
 
-    # Resolve scientifically exact location title & neutral technical subtitle (no promotional claims)
+    page_w_pt = page_w * pt_per_px
+    page_h_pt = page_h * pt_per_px
+    mx1 = map_x0 * pt_per_px
+    mx2 = (map_x0 + out_w) * pt_per_px
+    my1 = (page_h - (map_y0 + out_h)) * pt_per_px
+    my2 = (page_h - map_y0) * pt_per_px
+
+    # Exact ROI pixel dimensions inside map viewport (used for crisp 300 DPI raster overlays)
+    roi_x0 = max(0, round((rw - fw) / (fe - fw) * out_w))
+    roi_x1 = min(out_w, round((re_ - fw) / (fe - fw) * out_w))
+    roi_y0 = max(0, round((fn - rn) / (fn - fs) * out_h))
+    roi_y1 = min(out_h, round((fn - rs) / (fn - fs) * out_h))
+    roi_w = max(4, roi_x1 - roi_x0)
+    roi_h = max(4, roi_y1 - roi_y0)
+
+    # 1. Surrounding satellite basemap (Esri World Imagery)
+    basemap_img = (
+        _fetch_esri_basemap_wgs84(fw, fs, fe, fn, out_w, out_h)
+        if include_basemap
+        else None
+    )
+    has_basemap = basemap_img is not None
+
+    m1_name = res["model_row"]["name"]
+    m1_cfg = str(res["model_row"].get("config") or "")
+    m1_sensors = _CONFIG_SENSOR_LABELS.get(m1_cfg, m1_cfg or "SAR")
+    m1_thr = res["model_row"].get("threshold")
+
+    # Resolve scientifically exact location title & neutral technical subtitle
     clean_custom = (custom_title or "").strip()
     if clean_custom:
         title = clean_custom
@@ -1567,15 +1420,408 @@ def build_geopdf_map(
     thr_txt = f"  |  Umbral: {_fmt_num_es(float(m1_thr), 2)}" if m1_thr is not None else ""
     subtitle = f"Modelo: {m1_name} ({m1_sensors}){thr_txt}  |  {date_str}"
 
+    lon_ticks, lon_step = _nice_graticule_ticks(fw, fe, target_n=4)
+    lat_ticks, lat_step = _nice_graticule_ticks(fs, fn, target_n=4)
+
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        src_tif = tmp / "geopdf_sheet.tif"
+        gpkg_path = tmp / "geopdf_vectors.gpkg"
         hdr_png = tmp / "header.png"
         ftr_png = tmp / "footer.png"
         leg_png = tmp / "legend.png"
         col_png = tmp / "collar.png"
+        frame_png = tmp / "frame_sheet.png"
+        basemap_png = tmp / "basemap_esri.png"
+        decor_png = tmp / "graticule_north.png"
+        comp_xml = tmp / "composition.xml"
         out_pdf = tmp / "flood_map.pdf"
 
+        legend_entries: list[dict[str, Any]] = []
+        extra_kpis: list[str] = []
+        ocg_layers: list[tuple[str, str]] = []  # (layer_id, display_name)
+        content_blocks: list[str] = []
+
+        def _add_raster_ocg(
+            layer_id: str,
+            display_name: str,
+            rgba_arr: np.ndarray,
+            *,
+            opacity_scale: float = 1.0,
+            nearest: bool = False,
+        ) -> None:
+            resample = Image.Resampling.NEAREST if nearest else Image.Resampling.BILINEAR
+            ov_img = Image.fromarray(rgba_arr, mode="RGBA").resize((roi_w, roi_h), resample)
+            tif_p = tmp / f"lyr_{layer_id}.tif"
+            _write_rgba_geotiff(np.asarray(ov_img, dtype=np.uint8), sc.bounds_wgs84, tif_p, alpha_scale=opacity_scale)
+            ocg_layers.append((layer_id, display_name))
+            content_blocks.append(
+                f'      <IfLayerOn layerId="{layer_id}">\n'
+                f'        <Raster dataset="{_xml_esc(str(tif_p))}" georeferencingId="georef" tileSize="512">\n'
+                f'          <Blending function="Normal" opacity="1.0"/>\n'
+                f'        </Raster>\n'
+                f'      </IfLayerOn>'
+            )
+
+        def _add_vector_ocg(
+            layer_id: str,
+            gpkg_layer: str,
+            display_name: str,
+            gdf: gpd.GeoDataFrame,
+            *,
+            style_passes: list[str],
+        ) -> None:
+            if len(gdf) == 0:
+                return
+            gdf_clean = gdf.copy()
+            if gdf_clean.crs is None:
+                gdf_clean = gdf_clean.set_crs("EPSG:4326")
+            elif gdf_clean.crs.to_epsg() != 4326:
+                gdf_clean = gdf_clean.to_crs("EPSG:4326")
+            gdf_clean["geometry"] = gdf_clean.geometry.intersection(frame_box)
+            gdf_clean = gdf_clean[~gdf_clean.geometry.is_empty & gdf_clean.geometry.notna()].reset_index(drop=True)
+            if len(gdf_clean) == 0:
+                return
+            gdf_clean.to_file(gpkg_path, driver="GPKG", layer=gpkg_layer)
+            ocg_layers.append((layer_id, display_name))
+            vec_xml_parts: list[str] = []
+            last_idx = len(style_passes) - 1
+            for idx, ogr_style in enumerate(style_passes):
+                log_struct = (
+                    f'          <LogicalStructure displayLayerName="{_xml_esc(display_name)}" fieldToDisplay="etiqueta"/>\n'
+                    if idx == last_idx
+                    else ""
+                )
+                vec_xml_parts.append(
+                    f'        <Vector dataset="{_xml_esc(str(gpkg_path))}" layer="{_xml_esc(gpkg_layer)}" georeferencingId="georef">\n'
+                    f"{log_struct}"
+                    f'          <OGRStyleString>{_xml_esc(ogr_style)}</OGRStyleString>\n'
+                    f"        </Vector>"
+                )
+            content_blocks.append(
+                f'      <IfLayerOn layerId="{layer_id}">\n' + "\n".join(vec_xml_parts) + "\n      </IfLayerOn>"
+            )
+
+        # Layer 1: Cartographic sheet frame (header, DMS collar, neutral map backing, footer & sidebar)
+        ocg_layers.append(("l_frame", "Marco cartográfico y referencias"))
+        content_blocks.append(
+            f'      <IfLayerOn layerId="l_frame">\n'
+            f'        <Raster dataset="{_xml_esc(str(frame_png))}" x1="0" y1="0" x2="{page_w_pt:.6f}" y2="{page_h_pt:.6f}" tileSize="4096"/>\n'
+            f'      </IfLayerOn>'
+        )
+
+        # Layer 2: Toggleable Esri World Imagery satellite base
+        if has_basemap and basemap_img is not None:
+            basemap_img.save(basemap_png, format="PNG")
+            ocg_layers.append(("l_basemap", "Base satelital de contexto (Esri)"))
+            content_blocks.append(
+                f'      <IfLayerOn layerId="l_basemap">\n'
+                f'        <Raster dataset="{_xml_esc(str(basemap_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="512"/>\n'
+                f'      </IfLayerOn>'
+            )
+
+        # Footprint label (prepared early so legend stays in clean logical order)
+        footprint_lbl = (
+            "Huella de datos S1 válidos"
+            if (is_partial_footprint and sc.s1 is not None)
+            else ("Huella de datos válidos" if is_partial_footprint else "Polígono analizado (AOI)")
+        )
+        if show_roi_outline:
+            legend_entries.append(
+                {"kind": "box", "color": "none", "edge": "#D97706", "ls": "-", "lw": 1.5, "label": footprint_lbl}
+            )
+
+        # Layer 3: Partial-swath "Sin datos" hatch + pill badge (toggleable)
+        if is_partial_footprint:
+            nodata_small = (~valid_mask.astype(bool)).astype(np.uint8) * 255
+            nodata_roi = (
+                np.asarray(Image.fromarray(nodata_small, mode="L").resize((roi_w, roi_h), Image.Resampling.NEAREST)) > 127
+            )
+            if np.any(nodata_roi):
+                yy, xx = np.indices((roi_h, roi_w))
+                stripe_period = max(8, round(10 * scale))
+                stripe_w = max(1, round(1.5 * scale))
+                stripe = ((xx + yy) % stripe_period) < stripe_w
+                nd_rgba = np.zeros((roi_h, roi_w, 4), dtype=np.uint8)
+                nd_rgba[nodata_roi] = (148, 163, 184, 72)
+                nd_rgba[nodata_roi & stripe] = (241, 245, 249, 122)
+                nd_pil = Image.fromarray(nd_rgba, mode="RGBA")
+                nd_draw = ImageDraw.Draw(nd_pil)
+                nd_draw.rectangle((0, 0, roi_w - 1, roi_h - 1), outline=(226, 232, 240, 210), width=max(1, round(1.2 * scale)))
+                ys_nd, xs_nd = np.nonzero(nodata_roi)
+                nd_w, nd_h = round(96 * scale), round(26 * scale)
+                nd_badge = _render_nodata_badge(nd_w, nd_h, dpi_val)
+                bx = max(4, min(roi_w - nd_w - 4, int(np.median(xs_nd)) - nd_w // 2))
+                by = max(4, min(roi_h - nd_h - 4, int(np.median(ys_nd)) - nd_h // 2))
+                nd_pil.alpha_composite(nd_badge, (bx, by))
+                _add_raster_ocg("l_nodata", "Sin datos (fuera de huella)", np.asarray(nd_pil, dtype=np.uint8), nearest=True)
+                legend_entries.append(
+                    {"kind": "box", "color": "#CBD5E1", "edge": "#64748B", "hatch": "///", "lw": 0.9, "label": "Sin datos (fuera de huella)"}
+                )
+
+        # Layer 4+: Optional ROI imagery, spectral indices, terrain & validation rasters (each independently toggleable!)
+        if "s2_rgb" in active_layers and sc.s2 is not None:
+            _add_raster_ocg("l_s2_rgb", "Sentinel-2 RGB Natural", render_s2_rgb_rgba(sc.s2, valid_mask=valid_mask))
+            legend_entries.append({"kind": "box", "color": "#4B7A47", "label": "Sentinel-2 RGB Natural"})
+        if "s1_sar" in active_layers and sc.s1 is not None and np.any(np.isfinite(sc.s1)):
+            _add_raster_ocg("l_s1_sar", "S1 SAR (Radar VV/VH)", render_s1_rgba(sc.s1, valid_mask=valid_mask), opacity_scale=0.92)
+            legend_entries.append(
+                {"kind": "gradient", "colors": ["#111827", "#6B7280", "#F9FAFB"], "label": "S1 SAR (Oscuro=agua · Claro=urbano)"}
+            )
+        if "mndwi" in active_layers and sc.s2 is not None:
+            _add_raster_ocg("l_mndwi", "MNDWI (Sentinel-2)", render_water_index_rgba(sc.s2, index="mndwi", valid_mask=valid_mask), opacity_scale=0.80)
+            legend_entries.append(
+                {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "MNDWI (-0.5 seco -> +0.5 agua)"}
+            )
+        if "ndwi" in active_layers and sc.s2 is not None:
+            _add_raster_ocg("l_ndwi", "NDWI (Sentinel-2)", render_water_index_rgba(sc.s2, index="ndwi", valid_mask=valid_mask), opacity_scale=0.80)
+            legend_entries.append(
+                {"kind": "gradient", "colors": cmap_hex_stops("water_index"), "label": "NDWI (-0.5 seco -> +0.5 agua)"}
+            )
+        if "hand" in active_layers and sc.terrain is not None:
+            _add_raster_ocg("l_hand", "HAND (Altura sobre drenaje)", render_hand_rgba(sc.terrain, valid_mask=valid_mask), opacity_scale=0.72)
+            legend_entries.append(
+                {"kind": "gradient", "colors": cmap_hex_stops("hand"), "label": "HAND (0 m drenaje -> >=25 m)"}
+            )
+        if "low_hand" in active_layers and sc.terrain is not None:
+            _add_raster_ocg("l_low_hand", "Zonas bajas (HAND <= 2 m)", render_low_hand_rgba(sc.terrain, valid_mask=valid_mask), opacity_scale=0.70, nearest=True)
+            legend_entries.append({"kind": "box", "color": "#6366F1", "label": "Zonas bajas (HAND <= 2 m)"})
+        if "slope" in active_layers and sc.terrain is not None:
+            _add_raster_ocg("l_slope", "Pendiente (Slope)", render_slope_rgba(sc.terrain, valid_mask=valid_mask), opacity_scale=0.72)
+            legend_entries.append(
+                {"kind": "gradient", "colors": cmap_hex_stops("slope"), "label": "Pendiente (0° plano -> >=20°)"}
+            )
+
+        perm_mask = res["post"].perm_water_mask
+        if "perm_water" in active_layers and perm_mask is not None and perm_mask.any():
+            _add_raster_ocg(
+                "l_perm_water",
+                "Agua permanente (JRC 30m + MERIT 90m)",
+                render_mask_rgba(perm_mask, rgb=PERM_WATER_RGB, alpha=225),
+                opacity_scale=op,
+                nearest=True,
+            )
+            legend_entries.append({"kind": "box", "color": "#0F3D91", "label": "Agua permanente (JRC 30m + MERIT 90m)"})
+
+        if "proba" in active_layers:
+            _add_raster_ocg("l_proba", "Probabilidad del modelo", render_probability_rgba(res["proba"], valid_mask), opacity_scale=op)
+            legend_entries.append(
+                {"kind": "gradient", "colors": cmap_hex_stops("proba"), "label": "Prob. del modelo (0,25 -> >=0,80)"}
+            )
+        if "flood_m2" in active_layers and res2 is not None:
+            m2_name = res2["model_row"]["name"]
+            _add_raster_ocg(
+                "l_flood_m2",
+                f"Agua detectada ({m2_name})",
+                render_mask_rgba(res2["post"].flood_mask, rgb=MODEL2_WATER_RGB, alpha=210),
+                opacity_scale=op,
+                nearest=True,
+            )
+            legend_entries.append({"kind": "box", "color": "#A855F7", "label": f"Agua detectada ({m2_name})"})
+        if "comparison" in active_layers and res2 is not None:
+            _add_raster_ocg(
+                "l_comparison",
+                "Comparación M1 vs M2",
+                render_comparison_rgba(res["post"].flood_mask, res2["post"].flood_mask, valid_mask),
+                opacity_scale=op,
+                nearest=True,
+            )
+            legend_entries.append({"kind": "box", "color": "#008CFF", "label": "Consenso (M1 y M2)"})
+            legend_entries.append({"kind": "box", "color": "#F97316", "label": f"Solo {m1_name}"})
+            legend_entries.append({"kind": "box", "color": "#D946EF", "label": f"Solo {res2['model_row']['name']}"})
+        if "error_map" in active_layers and sc.label is not None:
+            _add_raster_ocg(
+                "l_errors",
+                "Errores (TP / FP / FN)",
+                render_error_map_rgba(sc.label, res["post"].raw_water_mask, valid_mask),
+                opacity_scale=op,
+                nearest=True,
+            )
+            legend_entries.append({"kind": "box", "color": "#008CFF", "label": "TP (Acierto agua)"})
+            legend_entries.append({"kind": "box", "color": "#F97316", "label": "FP (Exceso / falso pos.)"})
+            legend_entries.append({"kind": "box", "color": "#D946EF", "label": "FN (Omisión / falso neg.)"})
+
+        # --- Real Vector Layers with Clickable Attributes (`/UserProperties`) ---
+
+        # Vector Layer A: Optional Topographic Lowland Buffer (Option A: Buffer UTM + HAND <= 2 m)
+        if "lowland_buffer" in active_layers and buffer_m and int(buffer_m) > 0:
+            buf_bytes, buf_ha, buf_is_topo = build_lowland_buffer_geojson(
+                getattr(res["post"], "flood_gdf", None),
+                buffer_m=float(buffer_m),
+                terrain=sc.terrain,
+                profile=sc_profile,
+                valid_mask=valid_mask,
+                flood_mask=res["post"].flood_mask,
+                perm_water_mask=res["post"].perm_water_mask,
+            )
+            buf_fc = json.loads(buf_bytes.decode("utf-8"))
+            buf_geoms = [shapely_shape(f["geometry"]) for f in buf_fc.get("features", []) if f.get("geometry")]
+            buf_lbl = (
+                f"Franja cota baja (+{int(buffer_m)}m · HAND<=2m)"
+                if buf_is_topo
+                else f"Perímetro UTM (+{int(buffer_m)}m · sin HAND)"
+            )
+            if buf_geoms:
+                buf_alpha = f"{round(op * 125):02X}"
+                buf_gdf = gpd.GeoDataFrame(
+                    {
+                        "etiqueta": [f"{buf_lbl} ({_fmt_es(buf_ha)} ha)"] * len(buf_geoms),
+                        "capa": [buf_lbl] * len(buf_geoms),
+                        "radio_m": [int(buffer_m)] * len(buf_geoms),
+                        "area_ha": [round(float(buf_ha), 2)] * len(buf_geoms),
+                        "modo": ["topographic_hand_slope" if buf_is_topo else "geometric_utm"] * len(buf_geoms),
+                        "alcance": ["Terreno seco adyacente (no es simulación hidráulica)"] * len(buf_geoms),
+                    },
+                    geometry=buf_geoms,
+                    crs="EPSG:4326",
+                )
+                _add_vector_ocg(
+                    "l_lowland_buf",
+                    "franja_cota_baja",
+                    buf_lbl,
+                    buf_gdf,
+                    style_passes=[f"BRUSH(fc:#F59E0B{buf_alpha});PEN(c:#D97706,w:1.0pt)"],
+                )
+            legend_entries.append({"kind": "box", "color": "#FCD34D", "edge": "#D97706", "ls": "-", "lw": 1.1, "label": buf_lbl})
+            extra_kpis.append(f"Franja cota baja (+{int(buffer_m)} m): {_fmt_es(buf_ha)} ha")
+
+        # Vector Layer B: Primary detected water polygons with per-polygon attributes (or raster fallback if no flood_gdf)
+        if "flood_m1" in active_layers:
+            flood_gdf = getattr(res["post"], "flood_gdf", None)
+            if isinstance(flood_gdf, gpd.GeoDataFrame) and len(flood_gdf) > 0:
+                fg = flood_gdf.sort_values("area_ha", ascending=False).reset_index(drop=True)
+                geoms_v = fg.geometry
+                if len(fg) > 600:
+                    geoms_v = geoms_v.simplify(0.00003, preserve_topology=True)
+                rows_attr: list[dict[str, Any]] = []
+                for idx_r, row in fg.iterrows():
+                    rank = idx_r + 1
+                    a_ha = round(float(row["area_ha"]), 2)
+                    p_pct = round(float(row["conf_pct"]), 1) if "conf_pct" in fg.columns and np.isfinite(row["conf_pct"]) else None
+                    cat_p = ("Prob. >= 0,8" if (p_pct is not None and p_pct >= 80.0) else "Prob. < 0,8") if p_pct is not None else "N/D"
+                    lat_v = round(float(row["centroid_lat"]), 5) if "centroid_lat" in fg.columns else round(float(row.geometry.representative_point().y), 5)
+                    lon_v = round(float(row["centroid_lon"]), 5) if "centroid_lon" in fg.columns else round(float(row.geometry.representative_point().x), 5)
+                    rows_attr.append(
+                        {
+                            "etiqueta": f"Cuerpo #{rank} ({_fmt_es(a_ha, 2)} ha)",
+                            "sector": f"Cuerpo #{rank}",
+                            "area_ha": a_ha,
+                            "prob_media_pct": p_pct if p_pct is not None else -1.0,
+                            "categoria_prob": cat_p,
+                            "modelo": m1_name,
+                            "fecha_s1": sc.s1_date or "N/D",
+                            "fecha_s2": sc.s2_date or "N/D",
+                            "lat": lat_v,
+                            "lon": lon_v,
+                        }
+                    )
+                water_gdf = gpd.GeoDataFrame(rows_attr, geometry=list(geoms_v), crs=fg.crs or "EPSG:4326")
+                fill_alpha = f"{round(op * 215):02X}"
+                _add_vector_ocg(
+                    "l_flood_m1",
+                    "agua_detectada",
+                    f"Agua detectada no perm. ({m1_name})",
+                    water_gdf,
+                    style_passes=[f"BRUSH(fc:#00B4FF{fill_alpha});PEN(c:#0284C7,w:0.65pt)"],
+                )
+            else:
+                _add_raster_ocg(
+                    "l_flood_m1",
+                    f"Agua detectada no perm. ({m1_name})",
+                    render_mask_rgba(res["post"].flood_mask, rgb=FLOOD_WATER_RGB, alpha=220),
+                    opacity_scale=op,
+                    nearest=True,
+                )
+            legend_entries.append(
+                {"kind": "box", "color": "#00B4FF", "edge": "#0369A1", "label": f"Agua detectada no perm. ({m1_name})"}
+            )
+
+        if has_basemap:
+            legend_entries.append(
+                {"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Base satelital contexto (Esri · fecha ≠ evento)"}
+            )
+
+        # Vector Layer C: Valid-data footprint / AOI outline with scene metadata attributes
+        if show_roi_outline:
+            rings = _extract_roi_outline_wgs84(sc, valid_mask)
+            ring_lines = [LineString(r) for r in rings if len(r) >= 2]
+            if ring_lines:
+                valid_ha_attr = round(float(summary.get("valid_area_ha", summary["aoi_ha"])), 2)
+                bbox_ha_attr = round(float(summary.get("bbox_ha", summary["aoi_ha"])), 2)
+                fp_gdf = gpd.GeoDataFrame(
+                    {
+                        "etiqueta": [footprint_lbl] * len(ring_lines),
+                        "escena": [sc.scene_id] * len(ring_lines),
+                        "evento": [sc.event_name or "N/D"] * len(ring_lines),
+                        "area_valida_ha": [valid_ha_attr] * len(ring_lines),
+                        "area_chip_ha": [bbox_ha_attr] * len(ring_lines),
+                        "cobertura_pct": [round(valid_pct, 1)] * len(ring_lines),
+                        "modelo": [m1_name] * len(ring_lines),
+                        "crs_mapa": ["EPSG:4326"] * len(ring_lines),
+                    },
+                    geometry=ring_lines,
+                    crs="EPSG:4326",
+                )
+                _add_vector_ocg(
+                    "l_footprint",
+                    "huella_datos",
+                    footprint_lbl,
+                    fp_gdf,
+                    style_passes=[
+                        "PEN(c:#FFFFFFD8,w:2.2pt)",
+                        "PEN(c:#D97706,w:1.25pt)",
+                    ],
+                )
+
+        # Vector Layer D: 5 Largest Water Bodies (white halo + orange core + clickable attributes)
+        if "hotspots" in active_layers and summary.get("hotspots"):
+            hs_list = summary["hotspots"][:5]
+            hs_gdf = gpd.GeoDataFrame(
+                {
+                    "etiqueta": [f"Mayor {h['foco']} ({_fmt_es(h['area_ha'], 2)} ha)" for h in hs_list],
+                    "ranking": [str(h["foco"]) for h in hs_list],
+                    "area_ha": [round(float(h["area_ha"]), 2) for h in hs_list],
+                    "lat": [float(h["lat"]) for h in hs_list],
+                    "lon": [float(h["lon"]) for h in hs_list],
+                    "google_maps": [str(h.get("google_maps", "")) for h in hs_list],
+                },
+                geometry=[Point(float(h["lon"]), float(h["lat"])) for h in hs_list],
+                crs="EPSG:4326",
+            )
+            _add_vector_ocg(
+                "l_hotspots",
+                "mayores_cuerpos",
+                "5 mayores cuerpos de agua",
+                hs_gdf,
+                style_passes=[
+                    'SYMBOL(id:"ogr-sym-3",c:#FFFFFF,s:7.6pt)',
+                    'SYMBOL(id:"ogr-sym-3",c:#FF5722,s:5.4pt)',
+                ],
+            )
+            legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "5 mayores cuerpos de agua"})
+
+        # Top-most transparent cartographic decoration layer: subtle graticule hairlines + internal North rose
+        decor_img = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        decor_draw = ImageDraw.Draw(decor_img)
+        hair_color = (255, 255, 255, 72) if has_basemap else (71, 85, 105, 65)
+        grid_w = max(1, round(scale))
+        for lon in lon_ticks:
+            gx = (lon - fw) / max(fe - fw, 1e-9) * out_w - 0.5
+            decor_draw.line([(gx, 0), (gx, out_h - 1)], fill=hair_color, width=grid_w)
+        for lat in lat_ticks:
+            gy = (fn - lat) / max(fn - fs, 1e-9) * out_h - 0.5
+            decor_draw.line([(0, gy), (out_w - 1, gy)], fill=hair_color, width=grid_w)
+        north_sz = round(58 * scale)
+        north_margin = round(12 * scale)
+        decor_img.alpha_composite(_render_north_arrow_badge(north_sz, dpi_val), (out_w - north_sz - north_margin, north_margin))
+        decor_img.save(decor_png, format="PNG")
+        ocg_layers.append(("l_decor", "Grilla y rosa de los vientos"))
+        content_blocks.append(
+            f'      <IfLayerOn layerId="l_decor">\n'
+            f'        <Raster dataset="{_xml_esc(str(decor_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="512"/>\n'
+            f'      </IfLayerOn>'
+        )
+
+        # Render header, DMS coordinate collar, footer & right sidebar (now that `legend_entries` is finalized)
         _render_geopdf_header_png(
             hdr_png,
             width_px=page_w - 2 * pad,
@@ -1628,7 +1874,7 @@ def build_geopdf_map(
             pixel_res_m=pixel_res_m,
         )
 
-        # Clean white print canvas
+        # Assemble clean white print frame sheet with neutral backing inside map viewport (visible when Esri toggled off)
         sheet = Image.new("RGB", (page_w, page_h), (255, 255, 255))
         hdr_img = Image.open(hdr_png).convert("RGB").resize((page_w - 2 * pad, hdr_h), Image.Resampling.LANCZOS)
         col_img = Image.open(col_png).convert("RGB").resize((frame_w, frame_h), Image.Resampling.LANCZOS)
@@ -1637,42 +1883,49 @@ def build_geopdf_map(
 
         sheet.paste(hdr_img, (pad, pad))
         sheet.paste(col_img, (frame_x0, frame_y0))
-        sheet.paste(pil_map, (map_x0, map_y0))  # Exact bit-for-bit georeferenced map viewport
+        sheet.paste(Image.new("RGB", (out_w, out_h), (226, 232, 240)), (map_x0, map_y0))
         sheet.paste(ftr_img, (frame_x0, frame_y0 + frame_h + gap))
         sheet.paste(leg_img, (frame_x0 + frame_w + gap, frame_y0))
+        sheet.save(frame_png, format="PNG")
 
-        # Exact Affine transform mapping pixel (map_x0..map_x0+out_w, map_y0..map_y0+out_h) -> expanded frame WGS84
-        scale_x = (fe - fw) / out_w
-        scale_y = -(fn - fs) / out_h
-        origin_x = fw - map_x0 * scale_x
-        origin_y = fn - map_y0 * scale_y
-        sheet_transform = Affine(scale_x, 0.0, origin_x, 0.0, scale_y, origin_y)
-        neatline_wkt = f"POLYGON (({fw} {fs}, {fe} {fs}, {fe} {fn}, {fw} {fn}, {fw} {fs}))"
-
-        sheet_arr = np.transpose(np.asarray(sheet, dtype=np.uint8), (2, 0, 1))
-        with rasterio.open(
-            src_tif,
-            "w",
-            driver="GTiff",
-            height=page_h,
-            width=page_w,
-            count=3,
-            dtype="uint8",
-            crs="EPSG:4326",
-            transform=sheet_transform,
-        ) as dst:
-            dst.write(sheet_arr)
-
-        rio_copy(
-            src_tif,
-            out_pdf,
-            driver="PDF",
-            DPI=dpi_val,
-            GEO_ENCODING="ISO32000",
-            NEATLINE=neatline_wkt,
-            TITLE=title,
-            AUTHOR="Flood Mapper MVP",
-            SUBJECT=f"Detección de agua superficial — {m1_name} ({m1_sensors})",
+        # Build GDAL PDF COMPOSITION_FILE XML (top-to-bottom display order in PDF Layers panel: top overlays first!)
+        layer_tree_xml = "\n".join(
+            f'    <Layer id="{lid}" name="{_xml_esc(lname)}" initiallyVisible="true"/>'
+            for lid, lname in reversed(ocg_layers)
         )
+        subject_txt = f"Detección de agua superficial — {m1_name} ({m1_sensors})"
+        comp_xml.write_text(
+            f"""<PDFComposition>
+  <Metadata>
+    <Title>{_xml_esc(title)}</Title>
+    <Author>Flood Mapper MVP</Author>
+    <Subject>{_xml_esc(subject_txt)}</Subject>
+    <Creator>Flood Mapper MVP (GDAL ISO 32000 Multi-Layer GeoPDF)</Creator>
+  </Metadata>
+  <LayerTree displayOnlyOnVisiblePages="true">
+{layer_tree_xml}
+  </LayerTree>
+  <Page>
+    <DPI>{dpi_val}</DPI>
+    <Width>{page_w_pt:.6f}</Width>
+    <Height>{page_h_pt:.6f}</Height>
+    <Georeferencing id="georef" ISO32000ExtensionFormat="true">
+      <SRS dataAxisToSRSAxisMapping="2,1">EPSG:4326</SRS>
+      <BoundingBox x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}"/>
+      <ControlPoint x="{mx1:.6f}" y="{my1:.6f}" GeoX="{fw:.8f}" GeoY="{fs:.8f}"/>
+      <ControlPoint x="{mx2:.6f}" y="{my1:.6f}" GeoX="{fe:.8f}" GeoY="{fs:.8f}"/>
+      <ControlPoint x="{mx2:.6f}" y="{my2:.6f}" GeoX="{fe:.8f}" GeoY="{fn:.8f}"/>
+      <ControlPoint x="{mx1:.6f}" y="{my2:.6f}" GeoX="{fw:.8f}" GeoY="{fn:.8f}"/>
+    </Georeferencing>
+    <Content>
+{chr(10).join(content_blocks)}
+    </Content>
+  </Page>
+</PDFComposition>""",
+            encoding="utf-8",
+        )
+
+        _create_geopdf_from_composition(comp_xml, out_pdf)
         return out_pdf.read_bytes()
+
 
