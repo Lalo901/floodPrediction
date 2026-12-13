@@ -2543,7 +2543,7 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
                 st.markdown(
-                    "- **IoU de la clase agua (Intersección sobre Unión):** métrica de evaluación espacial y de superposición que mide cuánto coincide la máscara de píxeles de agua predicha por el modelo con la referencia manual (*ground truth*), evaluando exclusivamente la superficie con agua (*área compartida ÷ área total combinada*, sin que el terreno seco infle el resultado). Valores de 83%–89% indican un ajuste muy alto.\n"
+                    "- **IoU de la clase agua (Intersección sobre Unión):** métrica de evaluación espacial y de superposición que mide cuánto coincide la máscara de píxeles de agua predicha por el modelo con la referencia manual (*ground truth*), evaluando exclusivamente la superficie con agua (*píxeles de agua compartidos ÷ unión total de agua predicha y real*, sin verse sesgada por la extensión del terreno seco). Valores de 83%–89% indican un ajuste muy alto.\n"
                     "- **Agua detectada (Recall):** porcentaje del agua real que el modelo logró identificar. Como *Recall < Precisión*, una zona sin marcar no garantiza terreno seco: los sensores ópticos no atraviesan las copas de los árboles ni techos, y la señal radar en banda C se atenúa bajo vegetación densa, pudiendo quedar agua oculta sin detectar.\n"
                     "- **Precisión:** porcentaje del área segmentada como agua que correspondía efectivamente a agua real (baja tasa de falsas alarmas)."
                 )
