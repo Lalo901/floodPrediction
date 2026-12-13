@@ -2435,18 +2435,27 @@ def main() -> None:
             "S1_only": "Solo S1 (sin relieve)",
         }
         use_case_map = {
-            "rf_B": "Escena completa con cielo despejado (≤35% nubes)",
-            "rf_S2_only": "Solo imagen óptica S2 (ej. Zárate)",
-            "lightgbm_S2_only": "Ultrarrápido solo óptico (máx. Bolivia)",
-            "lightgbm_B": "Ultrarrápido multisensor (S1+S2+Terreno)",
-            "deeplabv3plus_B": "Red neuronal multisensor (contexto espacial)",
-            "deeplabv3plus_A": "Mejor opción bajo tormenta / nubes (solo radar)",
-            "rf_A": "Radar rápido bajo nubes en CPU liviano",
-            "lightgbm_A": "Radar ultrarrápido bajo nubes",
-            "lightgbm_S1_only": "Comparación de control sin relieve",
+            "rf_A": "Tormenta / cielo cubierto (árboles por píxel · 8,9 MB)",
+            "rf_B": "Cielo despejado ≤35% nubes (máximo IoU en prueba)",
+            "rf_S2_only": "Solo óptica S2 sin pasada radar (ej. Zárate)",
+            "lightgbm_A": "Tormenta / cielo cubierto (alternativa compacta · 0,4 MB)",
+            "lightgbm_B": "Cielo despejado ≤35% nubes (alternativa compacta · 0,4 MB)",
+            "lightgbm_S2_only": "Solo óptica S2 sin radar (máx. en Bolivia · 0,4 MB)",
+            "lightgbm_S1_only": "Control sin datos de relieve (prueba de ablación)",
+            "deeplabv3plus_A": "Tormenta / cielo cubierto (mayor desempeño solo radar)",
+            "deeplabv3plus_B": "Cielo despejado ≤35% nubes (segmentación espacial)",
         }
+        family_order = {"rf": 0, "lightgbm": 1, "deeplabv3plus": 2}
+        config_order = {"A": 0, "B": 1, "S2_only": 2, "S1_only": 3}
 
-        trained_models = [m for m in models if m["name"] != OPTICAL_MODEL_NAME]
+        trained_models = sorted(
+            [m for m in models if m["name"] != OPTICAL_MODEL_NAME],
+            key=lambda m: (
+                family_order.get(str(m.get("family")), 99),
+                config_order.get(str(m.get("config")), 99),
+                str(m.get("name", "")),
+            ),
+        )
         summary_rows = []
         for m in trained_models:
             summary_rows.append(
@@ -2467,70 +2476,88 @@ def main() -> None:
             pd.DataFrame(summary_rows),
             width="stretch",
             hide_index=True,
-            alt="Tabla comparativa de desempeño de los 9 modelos entrenados en prueba general y en Bolivia",
+            alt="Tabla comparativa de desempeño de los 9 modelos entrenados agrupados por familia de A hacia B",
             column_config={
-                "Modelo": st.column_config.TextColumn("Modelo", width="small"),
-                "Tipo": st.column_config.TextColumn("Tipo", width="small"),
-                "Datos": st.column_config.TextColumn("Datos", width="small"),
-                "Cuándo usarlo": st.column_config.TextColumn("Cuándo usarlo", width="medium"),
+                "Modelo": st.column_config.TextColumn("Modelo", width=132, alignment="center"),
+                "Tipo": st.column_config.TextColumn("Tipo", width=132, alignment="center"),
+                "Datos": st.column_config.TextColumn("Datos", width=132, alignment="center"),
+                "Cuándo usarlo": st.column_config.TextColumn("Cuándo usarlo", width=375, alignment="left"),
                 "IoU Test": st.column_config.ProgressColumn(
                     "IoU Test",
                     min_value=0.0,
                     max_value=100.0,
                     format="%.1f%%",
-                    width="small",
-                    help="Acierto del mapa (IoU): superposición exacta entre agua predicha y real en las 90 escenas de prueba.",
+                    width=112,
+                    help="Intersección sobre Unión (IoU): superposición entre el área segmentada y el agua real en las 90 escenas de prueba.",
                 ),
                 "IoU Bolivia": st.column_config.ProgressColumn(
                     "IoU Bolivia",
                     min_value=0.0,
                     max_value=100.0,
                     format="%.1f%%",
-                    width="small",
-                    help="Evento no visto: desempeño sobre las 15 escenas de Bolivia que nunca se usaron al entrenar.",
+                    width=112,
+                    help="Evento no visto: desempeño sobre las 15 escenas de Bolivia reservadas fuera del entrenamiento.",
                 ),
                 "Recall": st.column_config.ProgressColumn(
                     "Recall",
                     min_value=0.0,
                     max_value=100.0,
                     format="%.1f%%",
-                    width="small",
-                    help="Agua detectada: porcentaje del agua real que el modelo logró encontrar.",
+                    width=108,
+                    help="Agua detectada: porcentaje del agua real que el modelo logró identificar.",
                 ),
                 "Precisión": st.column_config.ProgressColumn(
                     "Precisión",
                     min_value=0.0,
                     max_value=100.0,
                     format="%.1f%%",
-                    width="small",
-                    help="Cuando el modelo marca agua, qué porcentaje efectivamente era agua.",
+                    width=108,
+                    help="Porcentaje del área segmentada como agua que corresponde efectivamente a agua real.",
                 ),
-                "Peso": st.column_config.NumberColumn("Peso", format="%.1f MB", width="small"),
+                "Peso": st.column_config.NumberColumn(
+                    "Peso",
+                    format="%.1f MB",
+                    width=76,
+                    alignment="center",
+                ),
             },
         )
 
-        g1, g2, g3 = st.columns(3, gap="small")
-        with g1, st.container(border=True):
-            st.markdown("**1. ¿Qué datos combinan los modelos?**")
-            st.markdown(
-                "- **Radar (Sentinel-1):** atraviesa nubes y opera de día o de noche; es el sensor clave durante tormentas, aunque la imagen tiene más ruido.\n"
-                "- **Óptico (Sentinel-2):** imagen en color e infrarrojo donde el agua se distingue con gran nitidez, pero necesita cielo despejado (≤35% nubes).\n"
-                "- **Terreno (DEM / Relieve):** modelo digital de elevación del suelo del que se derivan la pendiente y **HAND** (*altura vertical de cada punto sobre el cauce o arroyo más cercano*). Le indica al modelo dónde es físicamente esperable que el agua llegue o se estanque."
-            )
-        with g2, st.container(border=True):
-            st.markdown("**2. ¿Cómo leer los porcentajes?**")
-            st.markdown(
-                "- **Acierto mapa (IoU):** porcentaje de coincidencia exacta entre la mancha marcada por el modelo y el agua real etiquetada por expertos. Es la métrica más exigente en mapas (83–89% es un resultado alto).\n"
-                "- **Agua detectada (Recall):** de todo el agua real, qué fracción encontró el modelo. Como *Recall < Precisión*, la ausencia de marca no garantiza zona seca (puede haber agua oculta bajo árboles o techos).\n"
-                "- **Precisión:** confiabilidad de cada zona marcada como agua (baja tasa de falsas alarmas)."
-            )
-        with g3, st.container(border=True):
-            st.markdown("**3. ¿Por qué «Bolivia» figura aparte?**")
-            st.markdown(
-                "- Las 15 escenas de **Bolivia** quedaron **100% fuera del entrenamiento**: comprueban cómo responden los modelos ante una inundación y un país nunca vistos (como Zárate o Bahía Blanca).\n"
-                "- **Cielo despejado (con Sentinel-2):** los modelos de árboles (`rf_B`, `rf_S2_only`, `lightgbm_S2_only`) lideran en Bolivia (**83,4%–83,6%**) y pesan <8 MB. Cuando solo existe imagen óptica S2 (sin radar S1), la app habilita únicamente `rf_S2_only` y `lightgbm_S2_only`.\n"
-                "- **Tormenta / nubes (solo radar S1, sin S2):** el radar atraviesa las nubes y la red neuronal **`deeplabv3plus_A`** saca clara ventaja (**69,5% vs 56,6%**) porque analiza formas y contexto espacial, no píxeles aislados."
-            )
+        with st.expander("Guía de lectura — Datos, métricas y validación en Bolivia", expanded=False):
+            g1, g2, g3 = st.columns(3, gap="small")
+            with g1, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "1. ¿Qué datos combinan los modelos?</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **Radar (Sentinel-1):** atraviesa nubes y opera de día o de noche; es el sensor clave durante tormentas, aunque la imagen presenta más ruido.\n"
+                    "- **Óptico (Sentinel-2):** imagen en color e infrarrojo donde el agua se distingue, pero necesita cielo despejado (≤35% de nubes).\n"
+                    "- **Terreno (DEM / Relieve):** modelo digital de elevación del suelo del que se derivan la pendiente y **HAND** (*altura vertical de cada punto sobre el cauce o arroyo más cercano*). Le indica al modelo dónde es físicamente esperable que el agua llegue o se estanque."
+                )
+            with g2, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "2. ¿Cómo leer los porcentajes?</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **IoU (Intersección sobre Unión):** métrica de segmentación que mide cuánto coinciden el segmento de agua predicho por el modelo y el agua real etiquetada por expertos (*área compartida ÷ área total combinada*). Valores de 83%–89% indican un ajuste muy alto.\n"
+                    "- **Agua detectada (Recall):** porcentaje del agua real que el modelo logró identificar. Como *Recall < Precisión*, una zona sin marcar no garantiza terreno seco: los sensores ópticos no atraviesan las copas de los árboles ni techos, y la señal radar en banda C se atenúa bajo vegetación densa, pudiendo quedar agua oculta sin detectar.\n"
+                    "- **Precisión:** porcentaje del área segmentada como agua que correspondía efectivamente a agua real (baja tasa de falsas alarmas)."
+                )
+            with g3, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "3. ¿Bolivia se usó para entrenar?</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **No.** Las 15 escenas de **Bolivia** quedaron **100% fuera del entrenamiento y del ajuste**: sirven como prueba independiente ante una inundación y un país nunca vistos (como Zárate o Bahía Blanca).\n"
+                    "- **Cielo despejado (con Sentinel-2):** los modelos de árboles (`rf_B`, `rf_S2_only`, `lightgbm_S2_only`) alcanzan **83,4%–83,6%** en Bolivia con archivos livianos (<8 MB). Cuando solo existe imagen óptica S2 (sin pasada radar S1), la app habilita únicamente `rf_S2_only` y `lightgbm_S2_only`.\n"
+                    "- **Tormenta / cielo cubierto (solo radar S1, sin S2):** cuando las nubes bloquean el sensor óptico, el radar permite mapear igual; en este escenario la red neuronal **`deeplabv3plus_A`** obtiene el mayor rendimiento (**69,5% frente a 56,6% de `rf_A`**) porque interpreta la forma completa de los cuerpos de agua y su contexto espacial, mientras los árboles clasifican cada píxel por separado."
+                )
 
         with st.expander("Ver detalle técnico completo (umbral, validación, F1 y baselines físicos)", expanded=False):
             df_raw = pd.DataFrame(trained_models)[

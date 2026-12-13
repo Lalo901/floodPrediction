@@ -318,7 +318,12 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         assert page.get_by_text("s2_mndwi_terrain").count() == 0, "s2_mndwi_terrain fallback must stay hidden in UI!"
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / "e2e_modelos_view.png"), full_page=True)
-        print("7) PASS: Modelos view verified and s2_mndwi_terrain cleanly hidden from UI.")
+        page.get_by_text("Guía de lectura — Datos, métricas y validación en Bolivia").first.click()
+        _wait_idle(page)
+        page.get_by_text("3. ¿Bolivia se usó para entrenar?").first.wait_for(timeout=5_000)
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_modelos_guide_open.png"), full_page=True)
+        print("7) PASS: Modelos view, collapsible reading guide, and hidden s2_mndwi_terrain verified.")
 
         browser.close()
 
