@@ -150,48 +150,164 @@ BASEMAP_SPECS: dict[str, dict[str, Any]] = {
 _LAYER_CONTROL_CSS = """
 <style>
 .leaflet-control-layers {
-    background: rgba(18, 22, 29, 0.92) !important;
+    background: rgba(15, 23, 42, 0.92) !important;
+    backdrop-filter: blur(6px) !important;
+    -webkit-backdrop-filter: blur(6px) !important;
     color: #E5E7EB !important;
-    border: 1px solid #374151 !important;
-    border-radius: 6px !important;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45) !important;
+    border: 1px solid #334155 !important;
+    border-radius: 7px !important;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48) !important;
 }
 .leaflet-control-layers-expanded {
-    width: 215px !important;
-    max-width: 215px !important;
-    max-height: 215px !important;
+    width: 256px !important;
+    max-width: 268px !important;
+    max-height: 350px !important;
     overflow-y: auto !important;
     overflow-x: hidden !important;
-    padding: 6px 8px !important;
+    padding: 7px 9px !important;
     font-size: 11.5px !important;
-    line-height: 1.35 !important;
+    line-height: 1.38 !important;
     scrollbar-width: thin;
-    scrollbar-color: #64748B #111827;
+    scrollbar-color: #64748B #0F172A;
 }
 .leaflet-control-layers-expanded::-webkit-scrollbar {
     width: 6px;
 }
 .leaflet-control-layers-expanded::-webkit-scrollbar-track {
-    background: #111827;
+    background: #0F172A;
 }
 .leaflet-control-layers-expanded::-webkit-scrollbar-thumb {
     background: #64748B;
     border-radius: 3px;
 }
 .leaflet-control-layers label {
-    color: #E5E7EB !important;
+    color: #E2E8F0 !important;
     margin-bottom: 3px !important;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    display: block !important;
+    cursor: pointer !important;
+}
+.leaflet-control-layers label:hover {
+    color: #FFFFFF !important;
 }
 .leaflet-control-layers-separator {
-    border-top: 1px solid #374151 !important;
-    margin: 4px 0 !important;
+    border-top: 1px solid #334155 !important;
+    margin: 5px 0 !important;
+}
+.fm-layer-section-hdr {
+    font-size: 9.5px !important;
+    font-weight: 700 !important;
+    letter-spacing: 0.06em !important;
+    text-transform: uppercase !important;
+    color: #94A3B8 !important;
+    margin: 1px 0 4px 1px !important;
+    user-select: none !important;
+}
+.fm-tech-toggle {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    width: 100% !important;
+    margin: 6px 0 2px 0 !important;
+    padding: 5px 8px !important;
+    background: rgba(30, 41, 59, 0.85) !important;
+    color: #CBD5E1 !important;
+    border: 1px solid #334155 !important;
+    border-radius: 5px !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    cursor: pointer !important;
+    text-align: left !important;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease !important;
+}
+.fm-tech-toggle:hover {
+    background: rgba(51, 65, 85, 0.92) !important;
+    border-color: #64748B !important;
+    color: #F8FAFC !important;
+}
+.fm-tech-toggle.has-active {
+    border-color: rgba(56, 189, 248, 0.7) !important;
+    color: #E0F2FE !important;
+}
+.fm-tech-group {
+    margin: 4px 0 2px 2px !important;
+    padding: 4px 0 2px 8px !important;
+    border-left: 2px solid rgba(56, 189, 248, 0.40) !important;
+    background: rgba(15, 23, 42, 0.45) !important;
+    border-radius: 0 4px 4px 0 !important;
+}
+.fm-tech-group label {
+    color: #CBD5E1 !important;
+    font-size: 11px !important;
+}
+/* Translucent glassmorphic tooltips so underlying water polygons stay visible on hover */
+.leaflet-tooltip,
+.leaflet-tooltip.foliumtooltip {
+    background: rgba(15, 23, 42, 0.68) !important;
+    backdrop-filter: blur(4px) !important;
+    -webkit-backdrop-filter: blur(4px) !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(56, 189, 248, 0.55) !important;
+    border-radius: 6px !important;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32) !important;
+    padding: 5px 9px !important;
+    font-size: 11.5px !important;
+    line-height: 1.35 !important;
+    pointer-events: none !important;
+}
+.leaflet-tooltip table,
+.leaflet-tooltip.foliumtooltip table {
+    border-collapse: collapse !important;
+    margin: 0 !important;
+}
+.leaflet-tooltip th,
+.leaflet-tooltip.foliumtooltip th {
+    color: #94A3B8 !important;
+    font-weight: 600 !important;
+    text-align: left !important;
+    padding: 1px 8px 1px 0 !important;
+}
+.leaflet-tooltip td,
+.leaflet-tooltip.foliumtooltip td {
+    color: #F8FAFC !important;
+    font-weight: 500 !important;
+    padding: 1px 0 !important;
+}
+.leaflet-tooltip-top::before { border-top-color: rgba(15, 23, 42, 0.68) !important; }
+.leaflet-tooltip-bottom::before { border-bottom-color: rgba(15, 23, 42, 0.68) !important; }
+.leaflet-tooltip-left::before { border-left-color: rgba(15, 23, 42, 0.68) !important; }
+.leaflet-tooltip-right::before { border-right-color: rgba(15, 23, 42, 0.68) !important; }
+/* Matching dark-slate popups on click */
+.leaflet-popup-content-wrapper {
+    background: rgba(15, 23, 42, 0.90) !important;
+    backdrop-filter: blur(6px) !important;
+    -webkit-backdrop-filter: blur(6px) !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(56, 189, 248, 0.50) !important;
+    border-radius: 7px !important;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45) !important;
+}
+.leaflet-popup-tip {
+    background: rgba(15, 23, 42, 0.90) !important;
+}
+.leaflet-popup-content {
+    color: #F8FAFC !important;
+    font-size: 12px !important;
+    margin: 8px 11px !important;
+}
+.leaflet-popup-content th {
+    color: #94A3B8 !important;
+    padding-right: 8px !important;
+    text-align: left !important;
+}
+.leaflet-popup-content td {
+    color: #F8FAFC !important;
 }
 .leaflet-container .leaflet-control-mouseposition {
     margin: 0 0 6px 10px !important;
-    background: rgba(15, 23, 42, 0.90) !important;
+    background: rgba(15, 23, 42, 0.88) !important;
     color: #F1F5F9 !important;
     border: 1px solid #334155 !important;
     border-radius: 4px !important;
@@ -462,8 +578,8 @@ def _get_cached_interactive_flood_geojson(
     sub["area_txt"] = [f"{float(a):,.2f} ha" for a in sub["area_ha"]]
     if has_conf:
         sub["conf_txt"] = [
-            f"{float(c):.1f}% ({lvl})"
-            for c, lvl in zip(sub["conf_pct"], sub.get("conf_level", ["Alta"] * len(sub)), strict=True)
+            f"{float(c):.1f}% (P ≥ 0,8)" if float(c) >= 80.0 else f"{float(c):.1f}% (P < 0,8)"
+            for c in sub["conf_pct"]
         ]
     else:
         sub["conf_txt"] = "N/D"
@@ -559,16 +675,24 @@ def _build_result_map(
     urls = _get_cached_result_overlays(res, res2=res2)
     op = max(0.30, min(float(mask_opacity), 1.0))
 
+    # Profile 1 operational layers (always visible) vs Technical layers (collapsed until clicked)
+    operational_order: list[str] = []
+    technical_layers: list[str] = []
+
+    has_s2 = "s2" in urls
     if "s1" in urls:
+        s1_lbl = "S1 SAR (Radar VV/VH)"
         folium.raster_layers.ImageOverlay(
             image=urls["s1"],
             bounds=img_bounds,
-            name="S1 SAR (Radar VV/VH)",
+            name=s1_lbl,
             opacity=0.80,
             show=False,
         ).add_to(m)
+        if has_s2:
+            technical_layers.append(s1_lbl)
 
-    if "s2" in urls:
+    if has_s2:
         folium.raster_layers.ImageOverlay(
             image=urls["s2"],
             bounds=img_bounds,
@@ -582,6 +706,7 @@ def _build_result_map(
         folium.raster_layers.ImageOverlay(
             image=urls["ndwi"], bounds=img_bounds, name="NDWI (Agua S2 · BrBG)", opacity=0.80, show=False
         ).add_to(m)
+        technical_layers.extend(["MNDWI (Agua S2 · BrBG)", "NDWI (Agua S2 · BrBG)"])
 
     if "hand" in urls:
         folium.raster_layers.ImageOverlay(
@@ -593,6 +718,9 @@ def _build_result_map(
         folium.raster_layers.ImageOverlay(
             image=urls["slope"], bounds=img_bounds, name="Pendiente (Slope ° · RdYlGn)", opacity=0.70, show=False
         ).add_to(m)
+        technical_layers.extend(
+            ["HAND (m · terrain)", "Zonas bajas (HAND <= 2m)", "Pendiente (Slope ° · RdYlGn)"]
+        )
 
     if "perm" in urls:
         folium.raster_layers.ImageOverlay(
@@ -600,6 +728,7 @@ def _build_result_map(
         ).add_to(m)
 
     # Optional Topographic Lowland Buffer (Option A: Buffer UTM + HAND <= 2 m; OFF by default)
+    buf_name: str | None = None
     if res["post"].flood_gdf is not None and len(res["post"].flood_gdf) > 0:
         buf_bytes, _buf_ha, buf_is_topo = get_cached_lowland_buffer(res, int(lowland_buffer_m))
         buf_gj = json.loads(buf_bytes.decode("utf-8"))
@@ -628,13 +757,15 @@ def _build_result_map(
             ).add_to(m)
 
     m1_name = res["model_row"]["name"]
+    flood_main_lbl = f"Agua detectada {m1_name} (Cian)"
     flood_gj, gj_is_complete = _get_cached_interactive_flood_geojson(res)
+    operational_order.append(flood_main_lbl)
 
     if flood_gj is not None and gj_is_complete:
-        # Exact EPSG:3857 vector rendering with hover highlight, tooltip & popup (zero double-opacity)
+        # Exact EPSG:3857 vector rendering with crisp white/ice highlight, translucent tooltip & popup
         folium.GeoJson(
             flood_gj,
-            name=f"Inundación {m1_name} (Cian)",
+            name=flood_main_lbl,
             show=(res2 is None),
             style_function=lambda _f, _op=op: {
                 "color": "#0284C7",
@@ -643,40 +774,44 @@ def _build_result_map(
                 "fillOpacity": round(_op * 0.72, 2),
             },
             highlight_function=lambda _f, _op=op: {
-                "color": "#FACC15",
-                "weight": 2.6,
+                "color": "#FFFFFF",
+                "weight": 2.4,
                 "fillColor": "#38BDF8",
-                "fillOpacity": min(0.92, round(_op * 0.85, 2)),
+                "fillOpacity": min(0.88, round(_op * 0.82, 2)),
             },
             tooltip=folium.GeoJsonTooltip(
                 fields=["zona", "area_txt", "conf_txt", "coords_txt"],
-                aliases=["Sector:", "Área:", "Confianza:", "Centroide (Lat, Lon):"],
+                aliases=["Sector:", "Área:", "Prob. modelo:", "Centroide (Lat, Lon):"],
                 sticky=True,
             ),
             popup=folium.GeoJsonPopup(
                 fields=["zona", "area_txt", "conf_txt", "coords_txt"],
-                aliases=["Sector", "Área inundada", "Confianza modelo", "Coordenadas WGS84"],
+                aliases=["Sector", "Área detectada", "Probabilidad del modelo", "Coordenadas WGS84"],
             ),
         ).add_to(m)
+        raster_px_lbl = f"Agua detectada {m1_name} (Raster px)"
         folium.raster_layers.ImageOverlay(
             image=urls["flood1"],
             bounds=img_bounds,
-            name=f"Inundación {m1_name} (Raster px)",
+            name=raster_px_lbl,
             opacity=op,
             show=False,
         ).add_to(m)
+        technical_layers.append(raster_px_lbl)
     else:
         folium.raster_layers.ImageOverlay(
             image=urls["flood1"],
             bounds=img_bounds,
-            name=f"Inundación {m1_name} (Cian)",
+            name=flood_main_lbl,
             opacity=op,
             show=(res2 is None),
         ).add_to(m)
         if flood_gj is not None:
+            poly_top_lbl = f"Polígonos interactivos {m1_name} (Top 250)"
+            operational_order.append(poly_top_lbl)
             folium.GeoJson(
                 flood_gj,
-                name=f"Polígonos interactivos {m1_name} (Top 250)",
+                name=poly_top_lbl,
                 show=(res2 is None),
                 style_function=lambda _f: {
                     "color": "#0284C7",
@@ -685,39 +820,43 @@ def _build_result_map(
                     "fillOpacity": 0.04,
                 },
                 highlight_function=lambda _f: {
-                    "color": "#FACC15",
-                    "weight": 2.6,
+                    "color": "#FFFFFF",
+                    "weight": 2.4,
                     "fillColor": "#38BDF8",
                     "fillOpacity": 0.35,
                 },
                 tooltip=folium.GeoJsonTooltip(
                     fields=["zona", "area_txt", "conf_txt", "coords_txt"],
-                    aliases=["Sector:", "Área:", "Confianza:", "Centroide (Lat, Lon):"],
+                    aliases=["Sector:", "Área:", "Prob. modelo:", "Centroide (Lat, Lon):"],
                     sticky=True,
                 ),
                 popup=folium.GeoJsonPopup(
                     fields=["zona", "area_txt", "conf_txt", "coords_txt"],
-                    aliases=["Sector", "Área inundada", "Confianza modelo", "Coordenadas WGS84"],
+                    aliases=["Sector", "Área detectada", "Probabilidad del modelo", "Coordenadas WGS84"],
                 ),
             ).add_to(m)
 
+    proba_lbl = f"Probabilidad {m1_name} (YlGnBu)"
     folium.raster_layers.ImageOverlay(
         image=urls["proba"],
         bounds=img_bounds,
-        name=f"Probabilidad {m1_name} (YlGnBu)",
+        name=proba_lbl,
         opacity=op,
         show=False,
     ).add_to(m)
+    technical_layers.append(proba_lbl)
 
     if res2 is not None:
         m2_name = res2["model_row"]["name"]
+        m2_lbl = f"Agua detectada {m2_name} (Violeta)"
         folium.raster_layers.ImageOverlay(
             image=urls["flood2"],
             bounds=img_bounds,
-            name=f"Inundación {m2_name} (Violeta)",
+            name=m2_lbl,
             opacity=op,
             show=False,
         ).add_to(m)
+        technical_layers.append(m2_lbl)
         folium.raster_layers.ImageOverlay(
             image=urls["comp"],
             bounds=img_bounds,
@@ -725,14 +864,26 @@ def _build_result_map(
             opacity=op,
             show=True,
         ).add_to(m)
+        operational_order.append("Comparación M1 vs M2")
+
+    if "perm" in urls:
+        operational_order.append("Agua permanente (Azul)")
+    if buf_name is not None:
+        operational_order.append(buf_name)
+    if has_s2:
+        operational_order.append("S2 RGB Natural")
+    elif "s1" in urls:
+        operational_order.append("S1 SAR (Radar VV/VH)")
 
     if "gt" in urls:
         folium.raster_layers.ImageOverlay(
             image=urls["gt"], bounds=img_bounds, name="Ground Truth (Verde)", opacity=0.75, show=False
         ).add_to(m)
+        technical_layers.append("Ground Truth (Verde)")
         folium.raster_layers.ImageOverlay(
             image=urls["err"], bounds=img_bounds, name="Errores (TP/FP/FN)", opacity=op, show=False
         ).add_to(m)
+        operational_order.append("Errores (TP/FP/FN)")
 
     for hs in res["summary"].get("hotspots", [])[:5]:
         is_focused = focused_hotspot is not None and hs["foco"] == focused_hotspot["foco"]
@@ -759,9 +910,158 @@ def _build_result_map(
 
     _add_gis_controls(m)
     folium.LayerControl(collapsed=True).add_to(m)
+    _add_layer_control_grouping(
+        m,
+        operational_order=operational_order,
+        technical_layers=technical_layers,
+    )
     if enable_curtain:
         _add_vertical_curtain(m)
     return m
+
+
+def _add_layer_control_grouping(
+    m: folium.Map,
+    *,
+    operational_order: list[str],
+    technical_layers: list[str],
+) -> None:
+    """Group Leaflet LayerControl into Profile 1 operational layers + collapsible technical layers drawer."""
+    from branca.element import MacroElement
+    from jinja2 import Template
+
+    op_json = json.dumps(operational_order, ensure_ascii=False)
+    tech_json = json.dumps(technical_layers, ensure_ascii=False)
+    tpl = Template(
+        """
+        {% macro script(this, kwargs) %}
+        (function() {
+            var map = {{ this._parent.get_name() }};
+            var opOrder = """
+        + op_json
+        + """;
+            var techList = """
+        + tech_json
+        + """;
+            var techSet = new Set(techList);
+            var expanded = false;
+
+            function organize() {
+                var container = map.getContainer();
+                if (!container) return;
+                var overlaysBox = container.querySelector('.leaflet-control-layers-overlays');
+                if (!overlaysBox || overlaysBox.querySelector('.fm-tech-toggle')) return;
+
+                var rawLabels = Array.prototype.slice.call(overlaysBox.querySelectorAll('label'));
+                if (!rawLabels.length) return;
+
+                var byName = new Map();
+                rawLabels.forEach(function(lbl) {
+                    var txt = (lbl.textContent || '').trim();
+                    lbl.setAttribute('title', txt);
+                    byName.set(txt, lbl);
+                });
+
+                var opLabels = [];
+                var seen = new Set();
+                opOrder.forEach(function(name) {
+                    if (byName.has(name) && !seen.has(name)) {
+                        opLabels.push(byName.get(name));
+                        seen.add(name);
+                    }
+                });
+                rawLabels.forEach(function(lbl) {
+                    var txt = (lbl.textContent || '').trim();
+                    if (!seen.has(txt) && !techSet.has(txt)) {
+                        opLabels.push(lbl);
+                        seen.add(txt);
+                    }
+                });
+
+                var techLabels = [];
+                techList.forEach(function(name) {
+                    if (byName.has(name) && !seen.has(name)) {
+                        techLabels.push(byName.get(name));
+                        seen.add(name);
+                    }
+                });
+
+                var hdr = document.createElement('div');
+                hdr.className = 'fm-layer-section-hdr';
+                hdr.textContent = 'Capas operativas';
+                overlaysBox.insertBefore(hdr, overlaysBox.firstChild);
+
+                opLabels.forEach(function(lbl) {
+                    overlaysBox.appendChild(lbl);
+                });
+
+                if (techLabels.length > 0) {
+                    var toggleBtn = document.createElement('button');
+                    toggleBtn.type = 'button';
+                    toggleBtn.className = 'fm-tech-toggle';
+                    toggleBtn.setAttribute('data-testid', 'fm-tech-layers-toggle');
+                    toggleBtn.setAttribute('aria-expanded', 'false');
+
+                    var techGroup = document.createElement('div');
+                    techGroup.className = 'fm-tech-group';
+                    techGroup.setAttribute('data-testid', 'fm-tech-layers-group');
+                    techGroup.style.display = 'none';
+
+                    techLabels.forEach(function(lbl) {
+                        techGroup.appendChild(lbl);
+                    });
+
+                    function updateToggleLabel() {
+                        var activeCount = 0;
+                        techGroup.querySelectorAll('input[type="checkbox"]').forEach(function(cb) {
+                            if (cb.checked) activeCount += 1;
+                        });
+                        var arrow = expanded ? '▾' : '▸';
+                        var suffix = activeCount > 0
+                            ? ' (' + techLabels.length + ' · ' + activeCount + (activeCount === 1 ? ' activa)' : ' activas)')
+                            : ' (' + techLabels.length + ')';
+                        toggleBtn.textContent = arrow + ' Capas técnicas' + suffix;
+                        if (activeCount > 0) {
+                            toggleBtn.classList.add('has-active');
+                        } else {
+                            toggleBtn.classList.remove('has-active');
+                        }
+                    }
+
+                    L.DomEvent.disableClickPropagation(toggleBtn);
+                    L.DomEvent.disableScrollPropagation(toggleBtn);
+                    toggleBtn.addEventListener('click', function(e) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        expanded = !expanded;
+                        techGroup.style.display = expanded ? 'block' : 'none';
+                        toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+                        updateToggleLabel();
+                    });
+                    techGroup.addEventListener('change', updateToggleLabel);
+
+                    updateToggleLabel();
+                    overlaysBox.appendChild(toggleBtn);
+                    overlaysBox.appendChild(techGroup);
+                }
+            }
+
+            map.whenReady(function() {
+                organize();
+                setTimeout(organize, 80);
+            });
+            organize();
+        })();
+        {% endmacro %}
+        """
+    )
+
+    class _LayerGroupingElement(MacroElement):
+        def __init__(self) -> None:
+            super().__init__()
+            self._template = tpl
+
+    m.add_child(_LayerGroupingElement())
 
 
 def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:

@@ -92,18 +92,85 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
 
         # Verify P2 GIS controls (MousePosition, Fullscreen) and interactive GeoJson flood paths inside Folium iframe
         page.wait_for_timeout(1200)
-        gis_controls_ok = False
+        map_frame = None
         for frame in page.frames:
             mp = frame.locator(".leaflet-control-mouseposition")
             fs = frame.locator(".leaflet-control-zoom-fullscreen")
             paths = frame.locator(".leaflet-overlay-pane path.leaflet-interactive")
             if mp.count() > 0 and fs.count() > 0 and paths.count() > 0:
-                gis_controls_ok = True
+                map_frame = frame
                 break
-        assert gis_controls_ok, "Expected MousePosition, Fullscreen, and interactive GeoJson flood polygons in map iframe!"
+        assert map_frame is not None, (
+            "Expected MousePosition, Fullscreen, and interactive GeoJson flood polygons in map iframe!"
+        )
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / "e2e_p2_interactive_map.png"))
         print("3) PASS: Offline detection, MousePosition, Fullscreen, and interactive GeoJson polygons verified.")
+
+        # Verify P1: Profile 1 operational layers + collapsible technical layers drawer + translucent tooltip
+        lc_box = map_frame.locator(".leaflet-control-layers").first
+        lc_box.hover()
+        page.wait_for_timeout(250)
+        tech_btn = map_frame.locator('[data-testid="fm-tech-layers-toggle"]').first
+        tech_group = map_frame.locator('[data-testid="fm-tech-layers-group"]').first
+        tech_btn.wait_for(state="visible", timeout=5_000)
+        assert "▸ Capas técnicas" in (tech_btn.text_content() or ""), (
+            f"Expected collapsed technical layers button, got: {tech_btn.text_content()!r}"
+        )
+        assert not tech_group.is_visible(), "Technical layers group must start collapsed under Profile 1!"
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_p1_layers_collapsed.png"))
+
+        tech_btn.click()
+        page.wait_for_timeout(200)
+        assert tech_group.is_visible(), "Technical layers group must expand on click!"
+        assert "▾ Capas técnicas" in (tech_btn.text_content() or ""), (
+            f"Expected expanded technical layers button, got: {tech_btn.text_content()!r}"
+        )
+        assert "S1 SAR (Radar VV/VH)" in (tech_group.text_content() or ""), "Expected S1 SAR inside technical group"
+        assert "HAND (m · terrain)" in (tech_group.text_content() or ""), "Expected HAND inside technical group"
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_p1_layers_expanded.png"))
+
+        # Collapse LayerControl by moving to top-left of map iframe, then hit-test an unobstructed flood polygon pixel
+        frame_box = map_frame.frame_element().bounding_box()
+        assert frame_box is not None
+        page.mouse.move(frame_box["x"] + 24, frame_box["y"] + 24)
+        page.wait_for_timeout(250)
+
+        hover_pt = map_frame.evaluate(
+            """() => {
+                const dots = Array.from(document.querySelectorAll('.leaflet-overlay-pane path.leaflet-interactive'))
+                    .filter(p => (p.getAttribute('fill') || '').toLowerCase() === '#ff5722');
+                const offsets = [[-18, 0], [18, 0], [0, -18], [0, 18], [-26, -12], [26, 12], [-14, 14]];
+                for (const d of dots) {
+                    const r = d.getBoundingClientRect();
+                    const cx = r.left + r.width * 0.5;
+                    const cy = r.top + r.height * 0.5;
+                    for (const [dx, dy] of offsets) {
+                        const tx = cx + dx;
+                        const ty = cy + dy;
+                        const el = document.elementFromPoint(tx, ty);
+                        if (el && (el.getAttribute('fill') || '').toLowerCase() === '#00b4ff') {
+                            return { x: tx, y: ty };
+                        }
+                    }
+                }
+                return null;
+            }"""
+        )
+        assert hover_pt is not None, "Could not locate unobstructed flood polygon pixel (#00b4ff) for hover check!"
+        page.mouse.move(frame_box["x"] + hover_pt["x"], frame_box["y"] + hover_pt["y"])
+        page.wait_for_timeout(450)
+        tt = map_frame.locator(".leaflet-tooltip").first
+        tt.wait_for(state="visible", timeout=5_000)
+        bg = tt.evaluate("el => window.getComputedStyle(el).backgroundColor")
+        assert "rgba(15, 23, 42," in bg, f"Expected translucent dark-glass tooltip bg, got: {bg!r}"
+        tt_txt = tt.text_content() or ""
+        assert "Prob. modelo:" in tt_txt and "Polígono #" in tt_txt, f"Unexpected tooltip content: {tt_txt!r}"
+        if screenshot_dir is not None:
+            page.screenshot(path=str(screenshot_dir / "e2e_p1_translucent_tooltip.png"))
+        print("3-P1) PASS: Profile 1 grouped LayerControl, collapsible technical drawer, and translucent tooltip verified.")
 
         # Open Herramientas popover -> verify Franja adyacente de cota baja toggle & enable it on map
         page.get_by_role("button", name="Herramientas", exact=True).click()
