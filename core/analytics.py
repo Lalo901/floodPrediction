@@ -139,17 +139,36 @@ def compute_confidence_breakdown(
     }
 
 
+def _deep_interior_point(geom: Any) -> Any:
+    """Compute the Pole of Inaccessibility (deepest interior point) for a Polygon/MultiPolygon in metric CRS."""
+    from contextlib import suppress
+
+    from shapely.ops import polylabel
+
+    target = geom
+    if hasattr(geom, "geoms"):
+        polys = [g for g in geom.geoms if getattr(g, "area", 0.0) > 0.0]
+        if polys:
+            target = max(polys, key=lambda g: g.area)
+    with suppress(Exception):
+        pt = polylabel(target, tolerance=1.0)
+        if target.contains(pt) or target.covers(pt):
+            return pt
+    return target.representative_point()
+
+
 def extract_top_hotspots(
     flood_gdf: gpd.GeoDataFrame,
     top_n: int = 5,
 ) -> list[dict[str, Any]]:
-    """Return top-N largest water bodies with guaranteed-interior WGS84 coordinates and Google Maps link."""
+    """Return top-N largest water bodies with deepest interior WGS84 coordinates (polylabel) and Google Maps link."""
     if len(flood_gdf) == 0:
         return []
     ordered = flood_gdf.sort_values("area_ha", ascending=False).head(top_n)
     utm_crs = ordered.estimate_utm_crs()
-    # representative_point() is guaranteed strictly inside concave/C-shaped polygons (unlike centroid)
-    pts_wgs84 = ordered.to_crs(utm_crs).geometry.representative_point().to_crs("EPSG:4326")
+    utm_geoms = ordered.to_crs(utm_crs).geometry
+    pts_utm = gpd.GeoSeries([_deep_interior_point(g) for g in utm_geoms], crs=utm_crs)
+    pts_wgs84 = pts_utm.to_crs("EPSG:4326")
 
     hotspots: list[dict[str, Any]] = []
     for rank, ((_, row), pt) in enumerate(zip(ordered.iterrows(), pts_wgs84, strict=True), start=1):

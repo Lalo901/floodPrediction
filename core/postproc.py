@@ -105,8 +105,19 @@ def run_postprocessing(
         )
         flood_filtered = (label_ids > 0).astype(np.uint8)
 
+        from shapely.ops import polylabel
+
         utm_crs = flood_gdf.estimate_utm_crs()
-        interior_pts_wgs = flood_gdf.to_crs(utm_crs).geometry.representative_point().to_crs("EPSG:4326")
+        utm_geoms = flood_gdf.to_crs(utm_crs).geometry
+        pts_utm_list = []
+        for g in utm_geoms:
+            target = max(g.geoms, key=lambda p: p.area) if hasattr(g, "geoms") else g
+            try:
+                pt = polylabel(target, tolerance=1.0)
+                pts_utm_list.append(pt if target.covers(pt) else target.representative_point())
+            except Exception:  # noqa: BLE001
+                pts_utm_list.append(target.representative_point())
+        interior_pts_wgs = gpd.GeoSeries(pts_utm_list, crs=utm_crs).to_crs("EPSG:4326")
         flood_gdf["centroid_lat"] = [round(float(pt.y), 5) for pt in interior_pts_wgs]
         flood_gdf["centroid_lon"] = [round(float(pt.x), 5) for pt in interior_pts_wgs]
 

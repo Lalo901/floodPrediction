@@ -922,15 +922,48 @@ def test_geopdf_audit_fixes_representative_point_utm_and_demo_validation_block()
         assert b"area_ha" in blob and b"prob_media_pct" in blob
     assert pdf_demo != pdf_real
 
-    # 4. True sexagesimal DMS graticule ticks & formatting (no decimal-degree confusion)
-    from core.exports_gis import _format_coord_label, _nice_graticule_ticks
+    # 4. True sexagesimal DMS graticule ticks & formatting (Spanish N/S/E/O, no decimal-degree confusion)
+    from core.exports_gis import _blend_swatch_hex, _format_coord_label, _nice_graticule_ticks
 
     lat_ticks, lat_step = _nice_graticule_ticks(-14.270, -14.200)
     assert len(lat_ticks) >= 3
     assert _format_coord_label(-14.0 - 14.0 / 60.0, is_lat=True, step=1.0 / 60.0) == "14°14'S"
-    assert _format_coord_label(-65.0 - 15.0 / 60.0, is_lat=False, step=1.0 / 60.0) == "65°15'W"
+    assert _format_coord_label(-65.0 - 15.0 / 60.0, is_lat=False, step=1.0 / 60.0) == "65°15'O"
     assert _format_coord_label(-14.24, is_lat=True, step=30.0 / 3600.0) == "14°14'24\"S"
     assert all("'" in _format_coord_label(t, is_lat=True, step=lat_step) for t in lat_ticks)
+    assert _blend_swatch_hex((0, 180, 255), 0.72, (42, 72, 38)).startswith("#")
+
+
+def test_reverse_geocode_guards_oversized_rural_municipality(monkeypatch) -> None:
+    from core import geocoding
+
+    class _HugeAdminResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "boundingbox": ["-16.05", "-13.77", "-66.65", "-64.86"],  # >2 deg giant rural municipality
+                "address": {"city": "San Ignacio de Moxos", "state": "Beni", "country": "Bolivia"},
+            }
+
+    monkeypatch.setattr(geocoding.requests, "get", lambda *a, **kw: _HugeAdminResp())
+    lbl = geocoding.reverse_geocode_place(-14.2351, -65.2421)
+    assert lbl == "Beni, Bolivia (≈14,24°S, 65,24°O)"
+    assert "San Ignacio" not in lbl
+
+    class _NormalCityResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "boundingbox": ["-34.25", "-33.93", "-59.20", "-58.88"],  # ~0.32 deg urban locality
+                "address": {"city": "Zárate", "state": "Buenos Aires", "country": "Argentina"},
+            }
+
+    monkeypatch.setattr(geocoding.requests, "get", lambda *a, **kw: _NormalCityResp())
+    assert geocoding.reverse_geocode_place(-34.10, -59.02) == "Zárate, Buenos Aires, Argentina"
 
 
 

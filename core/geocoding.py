@@ -156,17 +156,33 @@ def reverse_geocode_place(
     if not isinstance(addr, dict):
         return None
 
-    locality = (
-        addr.get("city")
-        or addr.get("town")
-        or addr.get("municipality")
-        or addr.get("village")
-        or addr.get("county")
-        or addr.get("state_district")
-    )
-    # Strip Argentine administrative prefixes like "Partido de " or "Departamento "
-    if isinstance(locality, str):
-        locality = re.sub(r"^(?:Partido|Departamento|Municipio)\s+de\s+", "", locality.strip(), flags=re.IGNORECASE)
+    # Guard against giant rural municipalities (>0.60 deg ~65 km, e.g. San Ignacio de Moxos in Beni)
+    # where the town center can lie 80+ km away from the actual satellite scene.
+    oversized_admin = False
+    bbox = data.get("boundingbox")
+    if isinstance(bbox, list) and len(bbox) == 4:
+        try:
+            span_lat = abs(float(bbox[1]) - float(bbox[0]))
+            span_lon = abs(float(bbox[3]) - float(bbox[2]))
+            oversized_admin = max(span_lat, span_lon) > 0.60
+        except (TypeError, ValueError):
+            oversized_admin = False
+
+    locality = None
+    if not oversized_admin:
+        locality = (
+            addr.get("city")
+            or addr.get("town")
+            or addr.get("municipality")
+            or addr.get("village")
+            or addr.get("county")
+            or addr.get("state_district")
+        )
+        # Strip Argentine administrative prefixes like "Partido de " or "Departamento "
+        if isinstance(locality, str):
+            locality = re.sub(
+                r"^(?:Partido|Departamento|Municipio)\s+de\s+", "", locality.strip(), flags=re.IGNORECASE
+            )
 
     state = addr.get("state") or addr.get("province") or addr.get("region")
     country = addr.get("country")
@@ -177,5 +193,14 @@ def reverse_geocode_place(
             clean = p.strip()
             if clean and clean.lower() not in [x.lower() for x in parts]:
                 parts.append(clean)
-    return ", ".join(parts) if parts else None
+    if not parts:
+        return None
+    label = ", ".join(parts)
+    if oversized_admin:
+        lat_h = "N" if lat >= 0 else "S"
+        lon_h = "E" if lon >= 0 else "O"
+        lat_s = f"{abs(lat):.2f}".replace(".", ",")
+        lon_s = f"{abs(lon):.2f}".replace(".", ",")
+        return f"{label} (≈{lat_s}°{lat_h}, {lon_s}°{lon_h})"
+    return label
 

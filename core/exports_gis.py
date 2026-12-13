@@ -617,8 +617,8 @@ def _nice_graticule_ticks(vmin: float, vmax: float, target_n: int = 4) -> tuple[
 
 
 def _format_coord_label(val: float, *, is_lat: bool, step: float) -> str:
-    """Format geographic coordinate in standard sexagesimal notation (e.g. `14°14'S`, `65°15'W`, or `14°14'30"S`)."""
-    hemi = ("N" if val >= 0 else "S") if is_lat else ("E" if val >= 0 else "W")
+    """Format geographic coordinate in standard Spanish sexagesimal notation (e.g. `14°14'S`, `65°15'O`, or `14°14'30"S`)."""
+    hemi = ("N" if val >= 0 else "S") if is_lat else ("E" if val >= 0 else "O")
     total_sec = round(abs(val) * 3600.0)
     deg, rem = divmod(total_sec, 3600)
     mins, secs = divmod(rem, 60)
@@ -741,7 +741,7 @@ def _render_geopdf_header_png(
     height_px: int,
     title: str,
     subtitle: str,
-    dpi: int = 150,
+    dpi: int = 300,
 ) -> None:
     import matplotlib
 
@@ -759,15 +759,160 @@ def _render_geopdf_header_png(
     ax.add_patch(patches.Rectangle((0.0, 0.0), 0.008, 1.0, facecolor="#0284C7", edgecolor="none"))
     ax.add_patch(patches.Rectangle((0.001, 0.01), 0.998, 0.98, fill=False, edgecolor="#CBD5E1", lw=1.0))
 
-    title_size = 12.2 if len(title) <= 64 else (10.5 if len(title) <= 84 else 9.2)
+    title_size = 12.0 if len(title) <= 64 else (10.3 if len(title) <= 84 else 9.0)
     ax.text(0.022, 0.66, title, color="#0F172A", fontsize=title_size, fontweight="bold", va="center")
-    ax.text(0.022, 0.27, subtitle, color="#334155", fontsize=8.4, va="center")
+    ax.text(0.022, 0.27, subtitle, color="#334155", fontsize=8.3, va="center")
 
-    # Right cartographic badge (North arrow lives inside the map frame)
+    # Clean right cartographic badge (no internal standards jargon)
     ax.text(0.982, 0.68, "FLOOD MAPPER", color="#0369A1", fontsize=7.6, fontweight="bold", ha="right", va="center")
-    ax.text(0.982, 0.30, f"ISO 32000 · {dpi} DPI", color="#64748B", fontsize=6.8, ha="right", va="center")
+    ax.text(0.982, 0.30, f"MAPA TEMÁTICO · {dpi} DPI", color="#64748B", fontsize=6.6, ha="right", va="center")
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
+    plt.close(fig)
+
+
+def _blend_swatch_hex(
+    fg_rgb: tuple[int, int, int],
+    alpha_eff: float,
+    bg_rgb: tuple[int, int, int],
+) -> str:
+    """Return hex color matching an alpha-composited map layer over its background tone."""
+    a = max(0.0, min(1.0, float(alpha_eff)))
+    r = round(fg_rgb[0] * a + bg_rgb[0] * (1.0 - a))
+    g = round(fg_rgb[1] * a + bg_rgb[1] * (1.0 - a))
+    b = round(fg_rgb[2] * a + bg_rgb[2] * (1.0 - a))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _fetch_esri_locator_wgs84(
+    lat_c: float,
+    lon_c: float,
+    span_lon: float,
+    span_lat: float,
+    width_px: int,
+    height_px: int,
+    *,
+    timeout_s: float = 4.5,
+) -> tuple[Any, tuple[float, float, float, float]]:
+    """Fetch a compact regional Esri World_Topo_Map locator inset around `(lat_c, lon_c)`.
+
+    Returns `(PIL_RGB_image_or_None, (west, south, east, north))`. Fails gracefully offline.
+    """
+    import io
+    import math
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    import requests
+    from PIL import Image
+    from scipy.ndimage import map_coordinates
+
+    west = max(-179.5, lon_c - span_lon / 2.0)
+    east = min(179.5, lon_c + span_lon / 2.0)
+    south = max(-80.0, lat_c - span_lat / 2.0)
+    north = min(80.0, lat_c + span_lat / 2.0)
+    loc_bounds = (west, south, east, north)
+
+    def _lon_to_tx(lo: Any, z: int) -> Any:
+        return (lo + 180.0) / 360.0 * (2**z)
+
+    def _lat_to_ty(la: Any, z: int) -> Any:
+        rad = np.radians(np.clip(la, -85.0511, 85.0511))
+        return (1.0 - np.arcsinh(np.tan(rad)) / math.pi) / 2.0 * (2**z)
+
+    chosen_z = 5
+    for z in (7, 6, 5, 4):
+        x0 = math.floor(float(_lon_to_tx(west, z)))
+        x1 = math.floor(float(_lon_to_tx(east, z)))
+        y0 = math.floor(float(_lat_to_ty(north, z)))
+        y1 = math.floor(float(_lat_to_ty(south, z)))
+        if (x1 - x0 + 1) * (y1 - y0 + 1) <= 9:
+            chosen_z = z
+            break
+
+    n_max = (2**chosen_z) - 1
+    x_min = max(0, math.floor(float(_lon_to_tx(west, chosen_z))))
+    x_max = min(n_max, math.floor(float(_lon_to_tx(east, chosen_z))))
+    y_min = max(0, math.floor(float(_lat_to_ty(north, chosen_z))))
+    y_max = min(n_max, math.floor(float(_lat_to_ty(south, chosen_z))))
+    tile_coords = [(x, y) for y in range(y_min, y_max + 1) for x in range(x_min, x_max + 1)]
+    headers = {"User-Agent": "FloodMapperMVP/1.0 (https://github.com/Lalo901/floodPrediction)"}
+
+    def _get_tile(xy: tuple[int, int]) -> tuple[int, int, np.ndarray | None]:
+        tx, ty = xy
+        url = (
+            "https://server.arcgisonline.com/ArcGIS/rest/services/"
+            f"World_Topo_Map/MapServer/tile/{chosen_z}/{ty}/{tx}"
+        )
+        try:
+            resp = requests.get(url, headers=headers, timeout=timeout_s)
+            resp.raise_for_status()
+            return tx, ty, np.asarray(Image.open(io.BytesIO(resp.content)).convert("RGB"), dtype=np.uint8)
+        except Exception:  # noqa: BLE001
+            return tx, ty, None
+
+    tiles_w = (x_max - x_min + 1) * 256
+    tiles_h = (y_max - y_min + 1) * 256
+    mosaic = np.full((tiles_h, tiles_w, 3), 232, dtype=np.uint8)
+    ok_count = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for tx, ty, arr in pool.map(_get_tile, tile_coords):
+            if arr is not None and arr.shape == (256, 256, 3):
+                ox = (tx - x_min) * 256
+                oy = (ty - y_min) * 256
+                mosaic[oy : oy + 256, ox : ox + 256] = arr
+                ok_count += 1
+    if ok_count < max(1, len(tile_coords) // 2):
+        return None, loc_bounds
+
+    lons = west + (np.arange(width_px, dtype=np.float64) + 0.5) * (east - west) / width_px
+    lats = north - (np.arange(height_px, dtype=np.float64) + 0.5) * (north - south) / height_px
+    col_f = np.clip((_lon_to_tx(lons, chosen_z) - x_min) * 256.0 - 0.5, 0.0, tiles_w - 1.001)
+    row_f = np.clip((_lat_to_ty(lats, chosen_z) - y_min) * 256.0 - 0.5, 0.0, tiles_h - 1.001)
+    rr, cc = np.meshgrid(row_f, col_f, indexing="ij")
+    out = np.empty((height_px, width_px, 3), dtype=np.uint8)
+    for ch in range(3):
+        sampled = map_coordinates(mosaic[:, :, ch].astype(np.float32), [rr, cc], order=1, mode="nearest")
+        out[:, :, ch] = np.clip(sampled, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB"), loc_bounds
+
+
+def _render_hotspot_numbers_png(
+    out_path: Any,
+    *,
+    hotspots: list[dict[str, Any]],
+    fw: float,
+    fs: float,
+    fe: float,
+    fn: float,
+    out_w: int,
+    out_h: int,
+    dpi: int,
+) -> None:
+    """Render crisp centered bold white digits `1..5` inside each numbered water-body marker."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig = plt.figure(figsize=(out_w / dpi, out_h / dpi), dpi=dpi, facecolor="none")
+    ax = fig.add_axes([0, 0, 1, 1], facecolor="none")
+    ax.set_xlim(fw, fe)
+    ax.set_ylim(fs, fn)
+    ax.axis("off")
+
+    for rank, hs in enumerate(hotspots[:5], start=1):
+        ax.text(
+            float(hs["lon"]),
+            float(hs["lat"]),
+            str(rank),
+            color="#FFFFFF",
+            fontsize=5.4,
+            fontweight="bold",
+            ha="center",
+            va="center",
+        )
+    fig.savefig(out_path, format="PNG", dpi=dpi, transparent=True)
     plt.close(fig)
 
 
@@ -819,8 +964,8 @@ def _fmt_es(val: float | None, dec: int = 1) -> str:
     return f"{float(val):,.{dec}f}".replace(",", "_").replace(".", ",").replace("_", ".")
 
 
-def _render_nodata_badge(width_px: int, height_px: int, dpi: int) -> Any:
-    """Render a small crisp translucent 'Sin datos' label badge for partial-swath footprints."""
+def _render_nodata_badge(width_px: int, height_px: int, dpi: int, text: str = "Sin datos S1") -> Any:
+    """Render a crisp translucent 'Sin datos S1' label badge for partial-swath footprints."""
     import io
 
     import matplotlib
@@ -837,16 +982,16 @@ def _render_nodata_badge(width_px: int, height_px: int, dpi: int) -> Any:
     ax.axis("off")
     ax.add_patch(
         patches.FancyBboxPatch(
-            (0.05, 0.14),
-            0.90,
+            (0.04, 0.14),
+            0.92,
             0.72,
             boxstyle="round,pad=0.03,rounding_size=0.14",
-            facecolor=(1.0, 1.0, 1.0, 0.84),
+            facecolor=(1.0, 1.0, 1.0, 0.86),
             edgecolor="#475569",
             linewidth=0.9,
         )
     )
-    ax.text(0.50, 0.50, "Sin datos", color="#1E293B", fontsize=7.0, fontweight="bold", ha="center", va="center")
+    ax.text(0.50, 0.50, text, color="#1E293B", fontsize=6.9, fontweight="bold", ha="center", va="center")
     buf = io.BytesIO()
     fig.savefig(buf, format="PNG", dpi=dpi, transparent=True)
     plt.close(fig)
@@ -868,7 +1013,12 @@ def _render_geopdf_footer_png(
     utm_crs: str = "UTM",
     utm_zone: str = "",
     pixel_res_m: float = 10.0,
+    sources_text: str = "Sentinel-1 GRD · Sentinel-2 L1C",
+    author: str = "Flood Mapper MVP",
+    elaborated_date: str | None = None,
 ) -> None:
+    from datetime import date
+
     import matplotlib
 
     matplotlib.use("Agg")
@@ -885,26 +1035,32 @@ def _render_geopdf_footer_png(
 
     _ = roi_bounds_wgs84, utm_crs, utm_zone
     fw, fs, fe, fn = frame_bounds_wgs84
+    elab_str = elaborated_date or date.today().isoformat()
+
     ax.text(
         0.018,
-        0.70,
-        f"CRS: EPSG:4326 (WGS 84)  |  Resolución: ~{pixel_res_m:.0f} m/px  |  Opacidad: {opacity_pct}%",
+        0.79,
+        f"CRS: EPSG:4326 (WGS 84)  |  Resolución: ~{pixel_res_m:.0f} m/px  |  Opacidad: {opacity_pct}%  |  {dpi} DPI",
         color="#0F172A",
-        fontsize=6.2,
+        fontsize=5.95,
         fontweight="bold",
         va="center",
     )
-    base_lbl = (
-        "Base: Esri World Imagery (contexto; fecha ≠ evento)"
-        if has_basemap
-        else "Base cartográfica neutra (sin conexión)"
+    base_part = "Base Esri World Imagery (fecha ≠ evento)" if has_basemap else "Base cartográfica neutra"
+    ax.text(
+        0.018,
+        0.49,
+        f"Fuentes: {sources_text} · {base_part}",
+        color="#334155",
+        fontsize=5.55,
+        va="center",
     )
     ax.text(
         0.018,
-        0.27,
-        f"{base_lbl}  |  {dpi} DPI",
+        0.20,
+        f"Autor: {author}  |  Elaborado: {elab_str}  |  Apoyo a la decisión; no reemplaza la verificación en terreno.",
         color="#475569",
-        fontsize=5.8,
+        fontsize=5.35,
         va="center",
     )
 
@@ -913,12 +1069,12 @@ def _render_geopdf_footer_png(
     bar_frac_map, bar_lbl = _compute_scale_bar(fw, fe, lat_mid, map_width_px)
     bar_frac_footer = bar_frac_map * (float(map_width_px) / max(float(width_px), 1.0))
     x1 = 0.978
-    x0 = max(0.76, x1 - bar_frac_footer)
+    x0 = max(0.77, x1 - bar_frac_footer)
     xm = 0.5 * (x0 + x1)
-    ax.add_patch(patches.Rectangle((x0, 0.23), xm - x0, 0.21, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
-    ax.add_patch(patches.Rectangle((xm, 0.23), x1 - xm, 0.21, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
-    ax.text(x0, 0.69, "0", color="#0F172A", fontsize=6.2, ha="left", va="center")
-    ax.text(x1, 0.69, bar_lbl, color="#0F172A", fontsize=6.2, fontweight="bold", ha="right", va="center")
+    ax.add_patch(patches.Rectangle((x0, 0.36), xm - x0, 0.19, facecolor="#0F172A", edgecolor="#0F172A", lw=0.8))
+    ax.add_patch(patches.Rectangle((xm, 0.36), x1 - xm, 0.19, facecolor="#FFFFFF", edgecolor="#0F172A", lw=0.8))
+    ax.text(x0, 0.74, "0", color="#0F172A", fontsize=6.0, ha="left", va="center")
+    ax.text(x1, 0.74, bar_lbl, color="#0F172A", fontsize=6.0, fontweight="bold", ha="right", va="center")
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
     plt.close(fig)
@@ -935,7 +1091,10 @@ def _render_geopdf_legend_png(
     extra_kpis: list[str] | None = None,
     is_partial_footprint: bool = False,
     pixel_res_m: float = 10.0,
+    include_locator: bool = True,
 ) -> None:
+    import math
+
     import matplotlib
 
     matplotlib.use("Agg")
@@ -952,8 +1111,8 @@ def _render_geopdf_legend_png(
 
     ax.add_patch(patches.Rectangle((0.002, 0.002), 0.996, 0.996, fill=False, edgecolor="#CBD5E1", lw=1.0))
 
-    ax.text(0.055, 0.974, "REFERENCIAS", color="#0F172A", fontsize=8.8, fontweight="bold", va="top")
-    ax.plot([0.055, 0.945], [0.946, 0.946], color="#CBD5E1", lw=0.9)
+    ax.text(0.055, 0.976, "REFERENCIAS", color="#0F172A", fontsize=8.6, fontweight="bold", va="top")
+    ax.plot([0.055, 0.945], [0.948, 0.948], color="#CBD5E1", lw=0.9)
 
     sc = res["scene"]
     summary = res["summary"]
@@ -964,48 +1123,55 @@ def _render_geopdf_legend_png(
     valid_area_ha = float(summary.get("valid_area_ha", summary["aoi_ha"]))
     bbox_ha = float(summary.get("bbox_ha", summary["aoi_ha"]))
     valid_pct = float(summary.get("valid_pixel_pct", 100.0))
+    m_thr = res["model_row"].get("threshold")
+    thr_lbl = _fmt_num_es(float(m_thr), 2) if m_thr is not None else "0,50"
 
     kpi_lines = [
-        f"Agua detectada (no perm.): {_fmt_es(summary['flooded_ha'])} ha ({_fmt_es(summary['flooded_pct_of_valid'])}% área válida)",
-        f"Prob. del modelo ≥ 0,8: {_fmt_es(conf['high_conf_ha'])} ha ({_fmt_es(conf['high_conf_pct'])}%)",
+        f"Agua detectada (P ≥ {thr_lbl} · no perm.): {_fmt_es(summary['flooded_ha'])} ha ({_fmt_es(summary['flooded_pct_of_valid'])}%)",
+        f"  └ Subconjunto P ≥ 0,80: {_fmt_es(conf['high_conf_ha'])} ha ({_fmt_es(conf['high_conf_pct'])}% del agua)",
         f"Agua permanente descontada: {_fmt_es(summary['perm_water_ha'])} ha",
         f"Cuerpos de agua (MMU ≥ 0,10 ha): {_fmt_int_es(summary['flood_polygon_count'])}",
     ]
+    hotspots = summary.get("hotspots") or []
+    if hotspots:
+        hs_txt = " · ".join(f"{i}) {_fmt_es(h['area_ha'])}" for i, h in enumerate(hotspots[:5], start=1))
+        kpi_lines.append(f"Top 1–5 (ha): {hs_txt}")
     if is_partial_footprint:
         kpi_lines.append(
-            f"Área válida observada: {_fmt_es(valid_area_ha)} ha ({_fmt_es(valid_pct)}% de {_fmt_es(bbox_ha)} ha)"
+            f"Área válida: {_fmt_es(valid_area_ha)} ha ({_fmt_es(valid_pct)}% de {_fmt_es(bbox_ha)} ha)"
         )
     else:
         kpi_lines.append(f"Área analizada: {_fmt_es(valid_area_ha)} ha")
     if extra_kpis:
         kpi_lines.extend(extra_kpis)
 
-    # Reserve exact vertical layout zones so REFERENCIAS, RESUMEN, VALIDACIÓN (demo), and NOTAS never collide
+    # Reserve exact vertical layout zones for REFERENCIAS, LOCALIZACIÓN inset, RESUMEN, VALIDACIÓN (demo), and NOTAS
     has_demo_val = live_m is not None
-    y_note_top = 0.088
+    y_note_top = 0.084
     if has_demo_val:
-        val_block_h = 0.282
+        val_block_h = 0.276
         y_val_top = y_note_top + val_block_h
-        kpi_block_h = 0.042 + 0.0285 * len(kpi_lines)
-        y_kpi_top = min(0.66, y_val_top + kpi_block_h + 0.016)
+        kpi_block_h = 0.036 + 0.0245 * len(kpi_lines)
+        y_kpi_top = min(0.585, y_val_top + kpi_block_h + 0.014)
     else:
         y_val_top = y_note_top
-        kpi_block_h = 0.050 + 0.032 * len(kpi_lines)
-        y_kpi_top = min(0.42, max(0.30, y_note_top + kpi_block_h + 0.018))
+        kpi_block_h = 0.044 + 0.028 * len(kpi_lines)
+        y_kpi_top = min(0.40, max(0.28, y_note_top + kpi_block_h + 0.016))
 
-    avail_leg_h = max(0.22, 0.924 - (y_kpi_top + 0.022))
-    y = 0.918
-    step = min(0.043 if has_demo_val else 0.050, avail_leg_h / max(len(legend_entries), 1))
-    lbl_fs = 6.6 if (has_demo_val or len(legend_entries) > 8) else 7.0
+    # Draw compact legend entries from top down so unused gap opens cleanly for the locator inset map
+    avail_leg_h = max(0.18, 0.928 - (y_kpi_top + 0.020))
+    step = min(0.0305 if has_demo_val else 0.038, avail_leg_h / max(len(legend_entries), 1))
+    lbl_fs = 6.35 if (has_demo_val or len(legend_entries) > 7) else 6.8
+    y = 0.924
 
     for item in legend_entries:
         kind = item["kind"]
         label = item["label"]
         if kind == "box":
             rect = patches.Rectangle(
-                (0.055, y - 0.013),
-                0.092,
-                0.020,
+                (0.055, y - 0.011),
+                0.088,
+                0.017,
                 facecolor=item["color"],
                 edgecolor=item.get("edge", "#475569"),
                 linewidth=item.get("lw", 0.9),
@@ -1013,48 +1179,140 @@ def _render_geopdf_legend_png(
                 hatch=item.get("hatch"),
             )
             ax.add_patch(rect)
-            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs, va="center")
+            ax.text(0.164, y - 0.0025, label, color="#1E293B", fontsize=lbl_fs, va="center")
+        elif kind == "chip_frame":
+            # Slate backing + crisp inner white rectangle so the white chip border is unmistakably visible
+            ax.add_patch(
+                patches.Rectangle((0.055, y - 0.011), 0.088, 0.017, facecolor="#475569", edgecolor="#475569", lw=0.6)
+            )
+            ax.add_patch(
+                patches.Rectangle((0.061, y - 0.0085), 0.076, 0.012, fill=False, edgecolor="#FFFFFF", lw=1.0)
+            )
+            ax.text(0.164, y - 0.0025, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "circle":
-            diam_x = 0.030
+            diam_x = 0.028
             diam_y = diam_x * (width_px / max(height_px, 1))
             circ = patches.Ellipse(
-                (0.101, y - 0.003),
+                (0.099, y - 0.0025),
                 width=diam_x,
                 height=diam_y,
                 facecolor=item["color"],
                 edgecolor="#0F172A",
-                linewidth=0.9,
+                linewidth=0.85,
             )
             ax.add_patch(circ)
-            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs, va="center")
+            ax.text(0.099, y - 0.0025, "1", color="#FFFFFF", fontsize=4.8, fontweight="bold", ha="center", va="center")
+            ax.text(0.164, y - 0.0025, label, color="#1E293B", fontsize=lbl_fs, va="center")
         elif kind == "gradient":
             cmap = LinearSegmentedColormap.from_list("r", item["colors"])
             grad = np.linspace(0, 1, 64).reshape(1, -1)
-            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.055, 0.147, y - 0.013, y + 0.007], zorder=3)
+            ax.imshow(grad, aspect="auto", cmap=cmap, extent=[0.055, 0.143, y - 0.011, y + 0.006], zorder=3)
             ax.add_patch(
-                patches.Rectangle((0.055, y - 0.013), 0.092, 0.020, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
+                patches.Rectangle((0.055, y - 0.011), 0.088, 0.017, fill=False, edgecolor="#475569", lw=0.7, zorder=4)
             )
-            ax.text(0.172, y - 0.003, label, color="#1E293B", fontsize=lbl_fs - 0.1, va="center")
+            ax.text(0.164, y - 0.0025, label, color="#1E293B", fontsize=lbl_fs - 0.1, va="center")
         y -= step
 
+    # --- Regional Locator Inset Map (`LOCALIZACIÓN`) filling the open space cleanly ---
+    y_leg_bottom = y + step - 0.014
+    gap_for_loc = y_leg_bottom - (y_kpi_top + 0.020)
+    if gap_for_loc >= 0.105:
+        loc_h = min(0.20, gap_for_loc - 0.014)
+        loc_y0 = y_kpi_top + 0.022 + max(0.0, (gap_for_loc - 0.014 - loc_h) * 0.5)
+        loc_y1 = loc_y0 + loc_h
+        loc_x0, loc_x1 = 0.055, 0.945
+        box_w_px = max(80, round((loc_x1 - loc_x0) * width_px))
+        box_h_px = max(50, round((loc_y1 - loc_y0) * height_px))
+
+        rw, rs, re_, rn = sc.bounds_wgs84
+        lat_c = 0.5 * (rs + rn)
+        lon_c = 0.5 * (rw + re_)
+        cos_lat = max(0.25, math.cos(math.radians(lat_c)))
+        loc_aspect = box_w_px / max(box_h_px, 1)
+        span_lat = max(2.2, (rn - rs) * 42.0)
+        span_lon = min(14.0, (span_lat * loc_aspect) / cos_lat)
+        loc_img, (lw, ls_, le, ln) = (
+            _fetch_esri_locator_wgs84(lat_c, lon_c, span_lon, span_lat, box_w_px, box_h_px)
+            if include_locator
+            else (None, (lon_c - span_lon / 2, lat_c - span_lat / 2, lon_c + span_lon / 2, lat_c + span_lat / 2))
+        )
+
+        if loc_img is not None:
+            ax.imshow(np.asarray(loc_img), aspect="auto", extent=[loc_x0, loc_x1, loc_y0, loc_y1], zorder=2)
+        else:
+            ax.add_patch(
+                patches.Rectangle((loc_x0, loc_y0), loc_x1 - loc_x0, loc_y1 - loc_y0, facecolor="#E2E8F0", edgecolor="none", zorder=2)
+            )
+            # Subtle regional crosshair grid when offline
+            for frac in (0.25, 0.5, 0.75):
+                ax.plot([loc_x0 + (loc_x1 - loc_x0) * frac] * 2, [loc_y0, loc_y1], color="#CBD5E1", lw=0.6, zorder=2.5)
+                ax.plot([loc_x0, loc_x1], [loc_y0 + (loc_y1 - loc_y0) * frac] * 2, color="#CBD5E1", lw=0.6, zorder=2.5)
+
+        # Red AOI indicator centered on the scene inside the regional inset
+        cx = loc_x0 + (lon_c - lw) / max(le - lw, 1e-6) * (loc_x1 - loc_x0)
+        cy = loc_y0 + (lat_c - ls_) / max(ln - ls_, 1e-6) * (loc_y1 - loc_y0)
+        mw = max(0.030, (re_ - rw) / max(le - lw, 1e-6) * (loc_x1 - loc_x0))
+        mh = max(0.018, (rn - rs) / max(ln - ls_, 1e-6) * (loc_y1 - loc_y0))
+        ax.add_patch(
+            patches.Rectangle(
+                (cx - mw / 2, cy - mh / 2),
+                mw,
+                mh,
+                facecolor=(0.86, 0.15, 0.15, 0.25),
+                edgecolor="#DC2626",
+                lw=1.4,
+                zorder=4,
+            )
+        )
+        ax.plot([cx], [cy], marker="o", markersize=2.6, color="#DC2626", zorder=5)
+        ax.add_patch(
+            patches.Rectangle((loc_x0, loc_y0), loc_x1 - loc_x0, loc_y1 - loc_y0, fill=False, edgecolor="#64748B", lw=0.8, zorder=6)
+        )
+        # Compact title pill & regional width label
+        ax.text(
+            loc_x0 + 0.016,
+            loc_y1 - 0.008,
+            "LOCALIZACIÓN",
+            color="#0F172A",
+            fontsize=5.3,
+            fontweight="bold",
+            va="top",
+            ha="left",
+            bbox={"boxstyle": "round,pad=0.18", "facecolor": (1, 1, 1, 0.85), "edgecolor": "#94A3B8", "lw": 0.5},
+            zorder=7,
+        )
+        span_km = round((le - lw) * 111.32 * cos_lat / 10.0) * 10
+        ax.text(
+            loc_x1 - 0.014,
+            loc_y0 + 0.006,
+            f"ancho ≈ {span_km:,} km".replace(",", "."),
+            color="#1E293B",
+            fontsize=5.0,
+            va="bottom",
+            ha="right",
+            bbox={"boxstyle": "round,pad=0.14", "facecolor": (1, 1, 1, 0.82), "edgecolor": "none"},
+            zorder=7,
+        )
+
     # --- Operational KPI summary block ---
-    ax.plot([0.055, 0.945], [y_kpi_top + 0.010, y_kpi_top + 0.010], color="#CBD5E1", lw=0.9)
+    ax.plot([0.055, 0.945], [y_kpi_top + 0.008, y_kpi_top + 0.008], color="#CBD5E1", lw=0.9)
     ax.text(
         0.055,
         y_kpi_top - 0.003,
         "RESUMEN MÉTRICO",
         color="#0369A1",
-        fontsize=7.5,
+        fontsize=7.35,
         fontweight="bold",
         va="top",
     )
 
-    yk = y_kpi_top - 0.029
-    kpi_bottom = (y_val_top + 0.014) if has_demo_val else (y_note_top + 0.010)
-    kpi_step = min(0.0285, max(0.021, (yk - kpi_bottom) / max(len(kpi_lines), 1)))
-    kpi_fs = 6.45 if has_demo_val else 6.80
+    yk = y_kpi_top - 0.025
+    kpi_bottom = (y_val_top + 0.012) if has_demo_val else (y_note_top + 0.010)
+    kpi_step = min(0.0245, max(0.019, (yk - kpi_bottom) / max(len(kpi_lines), 1)))
+    kpi_fs = 6.15 if has_demo_val else 6.55
     for line in kpi_lines:
-        ax.text(0.055, yk, line, color="#334155", fontsize=kpi_fs, va="top")
+        color_ln = "#475569" if line.startswith("  └") else "#334155"
+        ax.text(0.055, yk, line, color=color_ln, fontsize=kpi_fs, va="top")
         yk -= kpi_step
 
     # --- Compact Validation block (ONLY in demo mode when ground-truth `live_metrics` exists) ---
@@ -1065,20 +1323,20 @@ def _render_geopdf_legend_png(
             y_val_top - 0.005,
             "VALIDACIÓN (MODO DEMOSTRACIÓN)",
             color="#0369A1",
-            fontsize=7.4,
+            fontsize=7.3,
             fontweight="bold",
             va="top",
         )
 
         # Table header bar
-        y_hdr = y_val_top - 0.030
+        y_hdr = y_val_top - 0.029
         ax.add_patch(
             patches.Rectangle((0.055, y_hdr - 0.021), 0.890, 0.023, facecolor="#E2E8F0", edgecolor="#CBD5E1", lw=0.6)
         )
         chip_col_lbl = f"Este chip ({sc.scene_id[:15]})"
-        ax.text(0.068, y_hdr - 0.010, "Métrica", color="#0F172A", fontsize=6.0, fontweight="bold", va="center")
-        ax.text(0.635, y_hdr - 0.010, chip_col_lbl, color="#0F172A", fontsize=5.85, fontweight="bold", ha="right", va="center")
-        ax.text(0.935, y_hdr - 0.010, "Bolivia (15 chips)", color="#0F172A", fontsize=5.85, fontweight="bold", ha="right", va="center")
+        ax.text(0.068, y_hdr - 0.010, "Métrica", color="#0F172A", fontsize=5.95, fontweight="bold", va="center")
+        ax.text(0.635, y_hdr - 0.010, chip_col_lbl, color="#0F172A", fontsize=5.8, fontweight="bold", ha="right", va="center")
+        ax.text(0.935, y_hdr - 0.010, "Bolivia (15 chips)", color="#0F172A", fontsize=5.8, fontweight="bold", ha="right", va="center")
 
         rows = [
             ("IoU agua", _fmt_num_es(live_m.get("iou")), _fmt_num_es(bol_ref.get("iou") if bol_ref else None)),
@@ -1086,15 +1344,15 @@ def _render_geopdf_legend_png(
             ("Recall", _fmt_num_es(live_m.get("recall")), _fmt_num_es(bol_ref.get("recall") if bol_ref else None)),
             ("F1", _fmt_num_es(live_m.get("f1")), _fmt_num_es(bol_ref.get("f1") if bol_ref else None)),
         ]
-        yt = y_hdr - 0.034
-        row_h = 0.0215
+        yt = y_hdr - 0.033
+        row_h = 0.021
         for idx, (m_lbl, v_chip, v_bol) in enumerate(rows):
             if idx % 2 == 1:
-                ax.add_patch(patches.Rectangle((0.055, yt - 0.0105), 0.890, row_h, facecolor="#F1F5F9", edgecolor="none"))
+                ax.add_patch(patches.Rectangle((0.055, yt - 0.010), 0.890, row_h, facecolor="#F1F5F9", edgecolor="none"))
             fw_row = "bold" if m_lbl in ("IoU agua", "Recall") else "normal"
-            ax.text(0.068, yt, m_lbl, color="#1E293B", fontsize=6.05, fontweight=fw_row, va="center")
-            ax.text(0.635, yt, v_chip, color="#0F172A", fontsize=6.05, fontweight=fw_row, ha="right", va="center")
-            ax.text(0.935, yt, v_bol, color="#334155", fontsize=6.05, fontweight=fw_row, ha="right", va="center")
+            ax.text(0.068, yt, m_lbl, color="#1E293B", fontsize=6.0, fontweight=fw_row, va="center")
+            ax.text(0.635, yt, v_chip, color="#0F172A", fontsize=6.0, fontweight=fw_row, ha="right", va="center")
+            ax.text(0.935, yt, v_bol, color="#334155", fontsize=6.0, fontweight=fw_row, ha="right", va="center")
             yt -= row_h
 
         # Compact confusion counts (TP / FP / FN / TN)
@@ -1102,17 +1360,17 @@ def _render_geopdf_legend_png(
             f"TP/FP/FN/TN chip: {_fmt_int_es(live_m.get('tp'))} / {_fmt_int_es(live_m.get('fp'))} / "
             f"{_fmt_int_es(live_m.get('fn'))} / {_fmt_int_es(live_m.get('tn'))}"
         )
-        ax.text(0.055, yt - 0.004, chip_cm, color="#334155", fontsize=5.6, va="top")
-        yt -= 0.020
+        ax.text(0.055, yt - 0.004, chip_cm, color="#334155", fontsize=5.55, va="top")
+        yt -= 0.0195
         if bol_ref and bol_ref.get("tp") is not None:
             bol_cm = (
                 f"Bolivia (15 chips): {_fmt_int_es(bol_ref.get('tp'))} / {_fmt_int_es(bol_ref.get('fp'))} / "
                 f"{_fmt_int_es(bol_ref.get('fn'))} / {_fmt_int_es(bol_ref.get('tn'))}"
             )
-            ax.text(0.055, yt - 0.002, bol_cm, color="#475569", fontsize=5.6, va="top")
-            yt -= 0.022
+            ax.text(0.055, yt - 0.002, bol_cm, color="#475569", fontsize=5.55, va="top")
+            yt -= 0.0215
 
-        # Explicit 2-line validation footnotes (no matplotlib wrap=True collision!)
+        # Explicit 2-line validation footnotes (zero wrap overlap)
         ref_px = live_m.get("valid_pixels")
         mapped_px = summary.get("valid_pixels") or int(np.count_nonzero(res["valid_mask"]))
         note_ref = (
@@ -1131,11 +1389,11 @@ def _render_geopdf_legend_png(
                 "Evaluación sobre píxeles válidos (ignorando -1);\n"
                 "sin agua detectada ≠ zona segura."
             )
-        ax.text(0.055, yt - 0.004, note_ref, color="#475569", fontsize=5.45, va="top", linespacing=1.28)
-        ax.text(0.055, yt - 0.044, note_bias, color="#92400E", fontsize=5.45, fontweight="bold", va="top", linespacing=1.28)
+        ax.text(0.055, yt - 0.004, note_ref, color="#475569", fontsize=5.4, va="top", linespacing=1.26)
+        ax.text(0.055, yt - 0.043, note_bias, color="#92400E", fontsize=5.4, fontweight="bold", va="top", linespacing=1.26)
 
-    # --- Source-aware methodological limits footer (Point #8) ---
-    ax.plot([0.055, 0.945], [y_note_top - 0.006, y_note_top - 0.006], color="#E2E8F0", lw=0.7)
+    # --- Source-aware methodological limits footer ---
+    ax.plot([0.055, 0.945], [y_note_top - 0.005, y_note_top - 0.005], color="#E2E8F0", lw=0.7)
     src_kind = getattr(sc, "source", "offline")
     if src_kind in ("gee", "gee_s2"):
         lim_txt = (
@@ -1155,7 +1413,7 @@ def _render_geopdf_legend_png(
             "Detecta agua superficial observada en la fecha satelital;\n"
             "no predice riesgo ni susceptibilidad futura."
         )
-    ax.text(0.055, 0.014, lim_txt, color="#64748B", fontsize=5.5, va="bottom", linespacing=1.28)
+    ax.text(0.055, 0.012, lim_txt, color="#64748B", fontsize=5.45, va="bottom", linespacing=1.26)
 
     fig.savefig(out_path, dpi=dpi, facecolor="#F8FAFC")
     plt.close(fig)
@@ -1351,7 +1609,7 @@ def build_geopdf_map(
     # Page layout geometry in pixels & PDF points (origin bottom-left for PDF composition)
     pad = round(28 * scale)
     hdr_h = round(106 * scale)
-    ftr_h = round(58 * scale)
+    ftr_h = round(74 * scale)
     leg_w = round(470 * scale)
     gap = round(18 * scale)
     collar_l = round(76 * scale)
@@ -1391,11 +1649,23 @@ def build_geopdf_map(
         else None
     )
     has_basemap = basemap_img is not None
+    swatch_bg = (42, 72, 38) if has_basemap else (226, 232, 240)
 
     m1_name = res["model_row"]["name"]
     m1_cfg = str(res["model_row"].get("config") or "")
     m1_sensors = _CONFIG_SENSOR_LABELS.get(m1_cfg, m1_cfg or "SAR")
     m1_thr = res["model_row"].get("threshold")
+
+    # Sensor product provenance for cartographic footer
+    src_kind = getattr(sc, "source", "offline")
+    src_parts: list[str] = []
+    if sc.s1 is not None and bool(np.any(np.isfinite(sc.s1))):
+        src_parts.append("Sentinel-1 GRD")
+    if sc.s2 is not None:
+        src_parts.append("Sentinel-2 L2A" if src_kind in ("gee", "gee_s2") else "Sentinel-2 L1C")
+    if not src_parts:
+        src_parts.append("GeoTIFF")
+    sources_text = " · ".join(src_parts)
 
     # Resolve scientifically exact location title & neutral technical subtitle
     clean_custom = (custom_title or "").strip()
@@ -1433,6 +1703,7 @@ def build_geopdf_map(
         frame_png = tmp / "frame_sheet.png"
         basemap_png = tmp / "basemap_esri.png"
         decor_png = tmp / "graticule_north.png"
+        hs_nums_png = tmp / "hotspot_nums.png"
         comp_xml = tmp / "composition.xml"
         out_pdf = tmp / "flood_map.pdf"
 
@@ -1469,6 +1740,7 @@ def build_geopdf_map(
             gdf: gpd.GeoDataFrame,
             *,
             style_passes: list[str],
+            extra_raster_xml: str = "",
         ) -> None:
             if len(gdf) == 0:
                 return
@@ -1497,6 +1769,8 @@ def build_geopdf_map(
                     f'          <OGRStyleString>{_xml_esc(ogr_style)}</OGRStyleString>\n'
                     f"        </Vector>"
                 )
+            if extra_raster_xml:
+                vec_xml_parts.append(extra_raster_xml)
             content_blocks.append(
                 f'      <IfLayerOn layerId="{layer_id}">\n' + "\n".join(vec_xml_parts) + "\n      </IfLayerOn>"
             )
@@ -1515,7 +1789,7 @@ def build_geopdf_map(
             ocg_layers.append(("l_basemap", "Base satelital de contexto (Esri)"))
             content_blocks.append(
                 f'      <IfLayerOn layerId="l_basemap">\n'
-                f'        <Raster dataset="{_xml_esc(str(basemap_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="512"/>\n'
+                f'        <Raster dataset="{_xml_esc(str(basemap_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="2048"/>\n'
                 f'      </IfLayerOn>'
             )
 
@@ -1530,13 +1804,15 @@ def build_geopdf_map(
                 {"kind": "box", "color": "none", "edge": "#D97706", "ls": "-", "lw": 1.5, "label": footprint_lbl}
             )
 
-        # Layer 3: Partial-swath "Sin datos" hatch + pill badge (toggleable)
+        # Layer 3: Partial-swath "Sin datos S1" hatch + pill badge + chip border (toggleable)
         if is_partial_footprint:
             nodata_small = (~valid_mask.astype(bool)).astype(np.uint8) * 255
             nodata_roi = (
                 np.asarray(Image.fromarray(nodata_small, mode="L").resize((roi_w, roi_h), Image.Resampling.NEAREST)) > 127
             )
             if np.any(nodata_roi):
+                nodata_badge_txt = "Sin datos S1" if sc.s1 is not None else "Sin datos"
+                nodata_lbl = "Sin datos S1 (fuera de huella)" if sc.s1 is not None else "Sin datos (fuera de huella)"
                 yy, xx = np.indices((roi_h, roi_w))
                 stripe_period = max(8, round(10 * scale))
                 stripe_w = max(1, round(1.5 * scale))
@@ -1546,16 +1822,19 @@ def build_geopdf_map(
                 nd_rgba[nodata_roi & stripe] = (241, 245, 249, 122)
                 nd_pil = Image.fromarray(nd_rgba, mode="RGBA")
                 nd_draw = ImageDraw.Draw(nd_pil)
-                nd_draw.rectangle((0, 0, roi_w - 1, roi_h - 1), outline=(226, 232, 240, 210), width=max(1, round(1.2 * scale)))
+                nd_draw.rectangle((0, 0, roi_w - 1, roi_h - 1), outline=(241, 245, 249, 225), width=max(1, round(1.3 * scale)))
                 ys_nd, xs_nd = np.nonzero(nodata_roi)
-                nd_w, nd_h = round(96 * scale), round(26 * scale)
-                nd_badge = _render_nodata_badge(nd_w, nd_h, dpi_val)
+                nd_w, nd_h = round(108 * scale), round(26 * scale)
+                nd_badge = _render_nodata_badge(nd_w, nd_h, dpi_val, text=nodata_badge_txt)
                 bx = max(4, min(roi_w - nd_w - 4, int(np.median(xs_nd)) - nd_w // 2))
                 by = max(4, min(roi_h - nd_h - 4, int(np.median(ys_nd)) - nd_h // 2))
                 nd_pil.alpha_composite(nd_badge, (bx, by))
-                _add_raster_ocg("l_nodata", "Sin datos (fuera de huella)", np.asarray(nd_pil, dtype=np.uint8), nearest=True)
+                _add_raster_ocg("l_nodata", nodata_lbl, np.asarray(nd_pil, dtype=np.uint8), nearest=True)
                 legend_entries.append(
-                    {"kind": "box", "color": "#CBD5E1", "edge": "#64748B", "hatch": "///", "lw": 0.9, "label": "Sin datos (fuera de huella)"}
+                    {"kind": "box", "color": "#CBD5E1", "edge": "#64748B", "hatch": "///", "lw": 0.9, "label": nodata_lbl}
+                )
+                legend_entries.append(
+                    {"kind": "chip_frame", "label": "Límite del chip (encuadre total)"}
                 )
 
         # Layer 4+: Optional ROI imagery, spectral indices, terrain & validation rasters (each independently toggleable!)
@@ -1600,7 +1879,8 @@ def build_geopdf_map(
                 opacity_scale=op,
                 nearest=True,
             )
-            legend_entries.append({"kind": "box", "color": "#0F3D91", "label": "Agua permanente (JRC 30m + MERIT 90m)"})
+            perm_swatch = _blend_swatch_hex(PERM_WATER_RGB, op * (225.0 / 255.0), swatch_bg)
+            legend_entries.append({"kind": "box", "color": perm_swatch, "edge": "#1E3A8A", "label": "Agua permanente (JRC 30m + MERIT 90m)"})
 
         if "proba" in active_layers:
             _add_raster_ocg("l_proba", "Probabilidad del modelo", render_probability_rgba(res["proba"], valid_mask), opacity_scale=op)
@@ -1616,7 +1896,8 @@ def build_geopdf_map(
                 opacity_scale=op,
                 nearest=True,
             )
-            legend_entries.append({"kind": "box", "color": "#A855F7", "label": f"Agua detectada ({m2_name})"})
+            m2_swatch = _blend_swatch_hex(MODEL2_WATER_RGB, op * (210.0 / 255.0), swatch_bg)
+            legend_entries.append({"kind": "box", "color": m2_swatch, "label": f"Agua detectada ({m2_name})"})
         if "comparison" in active_layers and res2 is not None:
             _add_raster_ocg(
                 "l_comparison",
@@ -1731,13 +2012,14 @@ def build_geopdf_map(
                     opacity_scale=op,
                     nearest=True,
                 )
+            water_swatch = _blend_swatch_hex(FLOOD_WATER_RGB, op * (215.0 / 255.0), swatch_bg)
             legend_entries.append(
-                {"kind": "box", "color": "#00B4FF", "edge": "#0369A1", "label": f"Agua detectada no perm. ({m1_name})"}
+                {"kind": "box", "color": water_swatch, "edge": "#0284C7", "label": f"Agua detectada no perm. ({m1_name})"}
             )
 
         if has_basemap:
             legend_entries.append(
-                {"kind": "box", "color": "#6B8E5A", "edge": "#475569", "label": "Base satelital contexto (Esri · fecha ≠ evento)"}
+                {"kind": "box", "color": "#516E46", "edge": "#475569", "label": "Base satelital contexto (Esri · fecha ≠ evento)"}
             )
 
         # Vector Layer C: Valid-data footprint / AOI outline with scene metadata attributes
@@ -1772,7 +2054,7 @@ def build_geopdf_map(
                     ],
                 )
 
-        # Vector Layer D: 5 Largest Water Bodies (white halo + orange core + clickable attributes)
+        # Vector Layer D: 5 Largest Water Bodies (numbered 1-5 white-halo orange dots + clickable attributes)
         if "hotspots" in active_layers and summary.get("hotspots"):
             hs_list = summary["hotspots"][:5]
             hs_gdf = gpd.GeoDataFrame(
@@ -1787,17 +2069,33 @@ def build_geopdf_map(
                 geometry=[Point(float(h["lon"]), float(h["lat"])) for h in hs_list],
                 crs="EPSG:4326",
             )
+            _render_hotspot_numbers_png(
+                hs_nums_png,
+                hotspots=hs_list,
+                fw=fw,
+                fs=fs,
+                fe=fe,
+                fn=fn,
+                out_w=out_w,
+                out_h=out_h,
+                dpi=dpi_val,
+            )
+            hs_nums_xml = (
+                f'        <Raster dataset="{_xml_esc(str(hs_nums_png))}" '
+                f'x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="2048"/>'
+            )
             _add_vector_ocg(
                 "l_hotspots",
                 "mayores_cuerpos",
-                "5 mayores cuerpos de agua",
+                "5 mayores cuerpos de agua (1–5)",
                 hs_gdf,
                 style_passes=[
-                    'SYMBOL(id:"ogr-sym-3",c:#FFFFFF,s:7.6pt)',
-                    'SYMBOL(id:"ogr-sym-3",c:#FF5722,s:5.4pt)',
+                    'SYMBOL(id:"ogr-sym-3",c:#FFFFFF,s:9.4pt)',
+                    'SYMBOL(id:"ogr-sym-3",c:#FF5722,s:7.2pt)',
                 ],
+                extra_raster_xml=hs_nums_xml,
             )
-            legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "5 mayores cuerpos de agua"})
+            legend_entries.append({"kind": "circle", "color": "#FF5722", "label": "5 mayores cuerpos (numerados 1–5)"})
 
         # Top-most transparent cartographic decoration layer: subtle graticule hairlines + internal North rose
         decor_img = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
@@ -1817,7 +2115,7 @@ def build_geopdf_map(
         ocg_layers.append(("l_decor", "Grilla y rosa de los vientos"))
         content_blocks.append(
             f'      <IfLayerOn layerId="l_decor">\n'
-            f'        <Raster dataset="{_xml_esc(str(decor_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="512"/>\n'
+            f'        <Raster dataset="{_xml_esc(str(decor_png))}" x1="{mx1:.6f}" y1="{my1:.6f}" x2="{mx2:.6f}" y2="{my2:.6f}" tileSize="2048"/>\n'
             f'      </IfLayerOn>'
         )
 
@@ -1861,6 +2159,7 @@ def build_geopdf_map(
             utm_crs=utm_crs,
             utm_zone=utm_zone,
             pixel_res_m=pixel_res_m,
+            sources_text=sources_text,
         )
         _render_geopdf_legend_png(
             leg_png,
@@ -1872,6 +2171,7 @@ def build_geopdf_map(
             extra_kpis=extra_kpis,
             is_partial_footprint=is_partial_footprint,
             pixel_res_m=pixel_res_m,
+            include_locator=include_basemap,
         )
 
         # Assemble clean white print frame sheet with neutral backing inside map viewport (visible when Esri toggled off)

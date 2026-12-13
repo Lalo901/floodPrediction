@@ -146,26 +146,30 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
         page.get_by_role("button", name="Cortina", exact=True).click()
         _wait_idle(page)
         curtain_found = False
-        for frame in page.frames:
-            slider = frame.locator('[data-testid="fm-curtain-slider"]')
-            if slider.count() > 0:
-                slider.first.wait_for(state="visible", timeout=10_000)
-                box = slider.first.bounding_box()
-                assert box is not None
-                # Drag divider slightly right so it bisects Bolivia_103757's eastern flooded swath
-                cx = box["x"] + box["width"] / 2.0
-                cy = box["y"] + box["height"] / 2.0
-                page.mouse.move(cx, cy)
-                page.mouse.down()
-                page.mouse.move(cx + 115, cy, steps=6)
-                page.mouse.up()
-                page.wait_for_timeout(300)
-                clip_val = frame.evaluate(
-                    "() => { const p = document.querySelector('.leaflet-overlay-pane'); return p ? p.style.clipPath : ''; }"
-                )
-                assert "polygon(" in clip_val, f"Expected overlayPane clipPath polygon, got: {clip_val!r}"
-                curtain_found = True
-                break
+        deadline = time.time() + 8.0
+        while not curtain_found and time.time() < deadline:
+            for frame in page.frames:
+                slider = frame.locator('[data-testid="fm-curtain-slider"]')
+                if slider.count() > 0:
+                    slider.first.wait_for(state="visible", timeout=10_000)
+                    box = slider.first.bounding_box()
+                    assert box is not None
+                    # Drag divider slightly right so it bisects Bolivia_103757's eastern flooded swath
+                    cx = box["x"] + box["width"] / 2.0
+                    cy = box["y"] + box["height"] / 2.0
+                    page.mouse.move(cx, cy)
+                    page.mouse.down()
+                    page.mouse.move(cx + 115, cy, steps=6)
+                    page.mouse.up()
+                    page.wait_for_timeout(300)
+                    clip_val = frame.evaluate(
+                        "() => { const p = document.querySelector('.leaflet-overlay-pane'); return p ? p.style.clipPath : ''; }"
+                    )
+                    assert "polygon(" in clip_val, f"Expected overlayPane clipPath polygon, got: {clip_val!r}"
+                    curtain_found = True
+                    break
+            if not curtain_found:
+                page.wait_for_timeout(250)
         assert curtain_found, "Vertical curtain slider [data-testid='fm-curtain-slider'] not found in map iframe!"
         if screenshot_dir is not None:
             page.screenshot(path=str(screenshot_dir / "e2e_curtain_active.png"))
