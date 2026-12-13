@@ -590,33 +590,44 @@ def _compute_scale_bar(west: float, east: float, lat_center: float, map_width_px
 
 
 def _nice_graticule_ticks(vmin: float, vmax: float, target_n: int = 4) -> tuple[list[float], float]:
-    """Compute clean rounded Lat/Lon graticule ticks strictly inside `(vmin, vmax)`."""
+    """Compute clean sexagesimal (arc-second / arc-minute / degree) Lat/Lon graticule ticks strictly inside `(vmin, vmax)`."""
     import math
 
-    span = max(vmax - vmin, 1e-6)
-    raw_step = span / max(target_n + 0.5, 2.0)
-    nice_steps = [
-        0.002, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0,
+    span_deg = max(vmax - vmin, 1e-6)
+    span_sec = span_deg * 3600.0
+    raw_step_sec = span_sec / max(target_n + 0.5, 2.0)
+    nice_steps_sec = [
+        5, 10, 15, 30,
+        60, 120, 300, 600, 900, 1800,
+        3600, 7200, 18000, 36000,
     ]
-    step = min(nice_steps, key=lambda s: abs(s - raw_step))
-    margin = span * 0.065
-    start_idx = math.ceil((vmin + margin) / step)
-    end_idx = math.floor((vmax - margin) / step)
-    ticks = [round(i * step, 6) for i in range(start_idx, end_idx + 1)]
+    step_sec = min(nice_steps_sec, key=lambda s: abs(s - raw_step_sec))
+    margin_sec = span_sec * 0.065
+    start_idx = math.ceil((vmin * 3600.0 + margin_sec) / step_sec)
+    end_idx = math.floor((vmax * 3600.0 - margin_sec) / step_sec)
+    ticks = [round((i * step_sec) / 3600.0, 8) for i in range(start_idx, end_idx + 1)]
     if len(ticks) < 2:
-        ticks = [round(vmin + span * f, 4) for f in (0.2, 0.5, 0.8)]
-        step = span * 0.3
-    elif len(ticks) > 6:
-        stride = math.ceil(len(ticks) / 5)
+        step_sec = max(5, round(span_sec / 3.5))
+        ticks = [round(vmin + span_deg * f, 8) for f in (0.2, 0.5, 0.8)]
+    elif len(ticks) > 5:
+        stride = math.ceil(len(ticks) / 4)
         ticks = ticks[::stride]
-        step = step * stride
-    return ticks, step
+        step_sec = step_sec * stride
+    return ticks, step_sec / 3600.0
 
 
 def _format_coord_label(val: float, *, is_lat: bool, step: float) -> str:
+    """Format geographic coordinate in standard sexagesimal notation (e.g. `14°14'S`, `65°15'W`, or `14°14'30"S`)."""
     hemi = ("N" if val >= 0 else "S") if is_lat else ("E" if val >= 0 else "W")
-    decimals = 3 if step < 0.01 else (2 if step < 0.1 else 1)
-    return f"{abs(val):.{decimals}f}°{hemi}"
+    total_sec = round(abs(val) * 3600.0)
+    deg, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    step_sec = step * 3600.0
+    if step_sec >= 3599.5 and mins == 0 and secs == 0:
+        return f"{deg}°{hemi}"
+    if step_sec >= 59.5 and secs == 0:
+        return f"{deg}°{mins:02d}'{hemi}"
+    return f"{deg}°{mins:02d}'{secs:02d}\"{hemi}"
 
 
 def _render_north_arrow_badge(size_px: int, dpi: int) -> Any:
@@ -872,13 +883,12 @@ def _render_geopdf_footer_png(
 
     ax.add_patch(patches.Rectangle((0.001, 0.02), 0.998, 0.96, fill=False, edgecolor="#CBD5E1", lw=0.9))
 
-    _ = roi_bounds_wgs84
+    _ = roi_bounds_wgs84, utm_crs, utm_zone
     fw, fs, fe, fn = frame_bounds_wgs84
-    utm_txt = f"{utm_crs} ({utm_zone})" if utm_zone else utm_crs
     ax.text(
         0.018,
         0.70,
-        f"Mapa: EPSG:4326  |  Áreas: {utm_txt}  |  Resolución: ~{pixel_res_m:.0f} m/px",
+        f"CRS: EPSG:4326 (WGS 84)  |  Resolución: ~{pixel_res_m:.0f} m/px  |  Opacidad: {opacity_pct}%",
         color="#0F172A",
         fontsize=6.2,
         fontweight="bold",
@@ -892,7 +902,7 @@ def _render_geopdf_footer_png(
     ax.text(
         0.018,
         0.27,
-        f"{base_lbl}  |  Opacidad: {opacity_pct}%  |  {dpi} DPI",
+        f"{base_lbl}  |  {dpi} DPI",
         color="#475569",
         fontsize=5.8,
         va="center",
@@ -954,7 +964,6 @@ def _render_geopdf_legend_png(
     valid_area_ha = float(summary.get("valid_area_ha", summary["aoi_ha"]))
     bbox_ha = float(summary.get("bbox_ha", summary["aoi_ha"]))
     valid_pct = float(summary.get("valid_pixel_pct", 100.0))
-    utm_zone = summary.get("utm_zone") or summary.get("utm_crs") or "UTM"
 
     kpi_lines = [
         f"Agua detectada (no perm.): {_fmt_es(summary['flooded_ha'])} ha ({_fmt_es(summary['flooded_pct_of_valid'])}% área válida)",
@@ -1033,7 +1042,7 @@ def _render_geopdf_legend_png(
     ax.text(
         0.055,
         y_kpi_top - 0.003,
-        f"RESUMEN MÉTRICO ({utm_zone})",
+        "RESUMEN MÉTRICO",
         color="#0369A1",
         fontsize=7.5,
         fontweight="bold",
@@ -1519,7 +1528,7 @@ def build_geopdf_map(
     ftr_h = round(58 * scale)
     leg_w = round(470 * scale)
     gap = round(18 * scale)
-    collar_l = round(68 * scale)
+    collar_l = round(76 * scale)
     collar_r = round(18 * scale)
     collar_t = round(26 * scale)
     collar_b = round(26 * scale)

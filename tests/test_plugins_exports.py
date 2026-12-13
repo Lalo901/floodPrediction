@@ -919,6 +919,16 @@ def test_geopdf_audit_fixes_representative_point_utm_and_demo_validation_block()
         assert blob.startswith(b"%PDF-") and b"/VP" in blob and b"/GCS" in blob
     assert pdf_demo != pdf_real
 
+    # 4. True sexagesimal DMS graticule ticks & formatting (no decimal-degree confusion)
+    from core.exports_gis import _format_coord_label, _nice_graticule_ticks
+
+    lat_ticks, lat_step = _nice_graticule_ticks(-14.270, -14.200)
+    assert len(lat_ticks) >= 3
+    assert _format_coord_label(-14.0 - 14.0 / 60.0, is_lat=True, step=1.0 / 60.0) == "14°14'S"
+    assert _format_coord_label(-65.0 - 15.0 / 60.0, is_lat=False, step=1.0 / 60.0) == "65°15'W"
+    assert _format_coord_label(-14.24, is_lat=True, step=30.0 / 3600.0) == "14°14'24\"S"
+    assert all("'" in _format_coord_label(t, is_lat=True, step=lat_step) for t in lat_ticks)
+
 
 
 
