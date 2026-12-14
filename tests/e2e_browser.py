@@ -4,7 +4,7 @@ Usage:
   - Self-hosted local Streamlit (default):
       .venv/bin/python tests/e2e_browser.py
   - Against a live URL (e.g. Cloudflare Tunnel or HF Space):
-      .venv/bin/python tests/e2e_browser.py --url https://segmentacioninundacion.capa8.com.ar
+      .venv/bin/python tests/e2e_browser.py --url https://your-app.example.com
 """
 
 from __future__ import annotations
