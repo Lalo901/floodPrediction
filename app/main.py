@@ -2523,6 +2523,50 @@ def main() -> None:
             },
         )
 
+        with st.expander("Variables de entrada por configuración (8 / 11 / 13 / 21 variables)", expanded=False):
+            st.caption(
+                "Resumen de configuraciones: **`S1_only` (8)** = Radar S1 · "
+                "**`Config A` (11)** = Radar S1 + Terreno · "
+                "**`S2_only` (13)** = Terreno + Óptico S2 · "
+                "**`Config B` (21)** = Radar S1 + Terreno + Óptico S2."
+            )
+            f1, f2, f3 = st.columns(3, gap="small")
+            with f1, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "Radar Sentinel-1 (8 variables)</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **`vv`** y **`vh`:** intensidad de eco radar (en dB) con filtro de ruido (*speckle*). En agua calma el eco rebota como en un espejo (valores oscuros).\n"
+                    "- **`vv_minus_vh`** y **`vv_vh_ratio`:** diferencia y cociente entre polarizaciones; ayudan a distinguir agua libre de suelo húmedo o vegetación inundada.\n"
+                    "- **`vv_mean_5`**, **`vv_std_5`**, **`vh_mean_5`**, **`vh_std_5`:** media y desvío estándar en ventana local 5×5 (50×50 m) para captar textura lisa del agua."
+                )
+            with f2, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "Terreno MDT / MERIT (3 variables)</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **`slope`:** pendiente local del terreno en grados (el agua se acumula en superficies planas).\n"
+                    "- **`hand`:** altura vertical sobre el cauce más cercano (*Height Above Nearest Drainage*, en metros, obtenida de MERIT Hydro).\n"
+                    "- **`dem_rel`:** elevación relativa respecto de su entorno inmediato (radio ~510 m); detecta depresiones locales."
+                )
+            with f3, st.container(border=True):
+                st.markdown(
+                    "<div style='text-align:center;font-weight:700;margin-bottom:8px'>"
+                    "Óptico Sentinel-2 (10 variables)</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    "- **6 bandas espectrales:** `B2` (Azul), `B3` (Verde), `B4` (Rojo), `B8` (Infrarrojo cercano NIR), `B11` y `B12` (Infrarrojo onda corta SWIR).\n"
+                    "- **`ndwi`** (Verde vs. NIR): resalta cuerpos de agua abierta.\n"
+                    "- **`mndwi`** (Verde vs. SWIR): separa agua de suelo y zonas urbanas.\n"
+                    "- **`ndvi`** (NIR vs. Rojo): identifica vegetación para evitar falsos positivos.\n"
+                    "- **`awei_nsh`:** índice especializado para separar agua de sombras."
+                )
+
         with st.expander("Guía de lectura — Datos, métricas y validación en Bolivia", expanded=False):
             g1, g2, g3 = st.columns(3, gap="small")
             with g1, st.container(border=True):
