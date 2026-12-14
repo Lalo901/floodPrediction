@@ -59,6 +59,9 @@ Thumbs.db
 .idea/
 .agents/
 
-# Notas y auditorías privadas locales
+# Notas, oratoria y auditorías privadas locales
 InfoCritica.md
+oratoria.md
+vivo_oratoria.md
+prompt_slides.md
 
