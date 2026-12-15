@@ -682,6 +682,9 @@ def _build_result_map(
 
     m = folium.Map(location=center, zoom_start=zoom_init, tiles=None, control_scale=True)
     _add_basemap_layers(m, active_basemap=active_basemap)
+    # Dedicated pane between basemaps (tilePane=200) and model masks (overlayPane=400)
+    # so S1/S2 event imagery always sits below masks and works cleanly with the vertical Curtain.
+    folium.map.CustomPane("fm_event_pane", z_index=350).add_to(m)
 
     img_bounds = [[south, west], [north, east]]
     urls = _get_cached_result_overlays(res, res2=res2)
@@ -691,17 +694,22 @@ def _build_result_map(
     operational_order: list[str] = []
     technical_layers: list[str] = []
 
+    model_cfg = str(res["model_row"].get("config") or "")
+    has_s1 = "s1" in urls
     has_s2 = "s2" in urls
-    if "s1" in urls:
+    primary_event_is_s1 = (model_cfg in ("A", "S1_only") and has_s1) or (has_s1 and not has_s2)
+
+    if has_s1:
         s1_lbl = "S1 SAR (Radar VV/VH)"
         folium.raster_layers.ImageOverlay(
             image=urls["s1"],
             bounds=img_bounds,
             name=s1_lbl,
-            opacity=0.80,
+            opacity=0.88,
             show=False,
+            pane="fm_event_pane",
         ).add_to(m)
-        if has_s2:
+        if not primary_event_is_s1:
             technical_layers.append(s1_lbl)
 
     if has_s2:
@@ -709,9 +717,12 @@ def _build_result_map(
             image=urls["s2"],
             bounds=img_bounds,
             name="S2 RGB Natural",
-            opacity=0.88,
-            show=("s1" not in urls),
+            opacity=0.92,
+            show=(not has_s1),
+            pane="fm_event_pane",
         ).add_to(m)
+        if primary_event_is_s1:
+            technical_layers.append("S2 RGB Natural")
         folium.raster_layers.ImageOverlay(
             image=urls["mndwi"], bounds=img_bounds, name="MNDWI (Agua S2 · BrBG)", opacity=0.80, show=False
         ).add_to(m)
@@ -882,10 +893,10 @@ def _build_result_map(
         operational_order.append("Agua permanente (Azul)")
     if buf_name is not None:
         operational_order.append(buf_name)
-    if has_s2:
-        operational_order.append("S2 RGB Natural")
-    elif "s1" in urls:
+    if primary_event_is_s1:
         operational_order.append("S1 SAR (Radar VV/VH)")
+    elif has_s2:
+        operational_order.append("S2 RGB Natural")
 
     if "gt" in urls:
         folium.raster_layers.ImageOverlay(
@@ -1077,8 +1088,10 @@ def _add_layer_control_grouping(
 
 
 def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
-    """Attach a draggable vertical wipe curtain to Leaflet that clips all active overlay layers
-    (`.leaflet-overlay-pane`) on the left and reveals the clean base map on the right."""
+    """Attach a smart 3-in-1 draggable vertical wipe curtain to Leaflet:
+    - With model masks active + S2/S1 active: clips masks (overlayPane) on the left to reveal the real event image (fm_event_pane) on the right.
+    - With model masks active + no S2/S1: clips masks on the left to reveal the dry reference basemap (tilePane) on the right.
+    - With only S2/S1 active (no masks): clips the real event image (fm_event_pane) on the left to reveal the dry basemap on the right."""
     from branca.element import MacroElement
     from jinja2 import Template
 
@@ -1124,7 +1137,7 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
             top: 10px;
             padding: 3px 8px;
             border-radius: 4px;
-            background: rgba(15, 23, 42, 0.82);
+            background: rgba(15, 23, 42, 0.84);
             border: 1px solid #334155;
             color: #F8FAFC;
             font-size: 11px;
@@ -1149,7 +1162,7 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
             var line = document.createElement('div');
             line.className = 'fm-curtain-line';
             line.setAttribute('data-testid', 'fm-curtain-slider');
-            line.setAttribute('title', 'Arrastrá de derecha a izquierda para descubrir el mapa satelital base');
+            line.setAttribute('title', 'Arrastrá para comparar máscaras contra la escena real (S2/S1) o el mapa base');
 
             var grip = document.createElement('div');
             grip.className = 'fm-curtain-grip';
@@ -1158,11 +1171,13 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
 
             var tagL = document.createElement('div');
             tagL.className = 'fm-curtain-tag fm-curtain-tag-left';
-            tagL.textContent = 'Capas activas';
+            tagL.setAttribute('data-testid', 'fm-curtain-tag-left');
+            tagL.textContent = 'Agua / capas activas';
 
             var tagR = document.createElement('div');
             tagR.className = 'fm-curtain-tag fm-curtain-tag-right';
-            tagR.textContent = 'Mapa base';
+            tagR.setAttribute('data-testid', 'fm-curtain-tag-right');
+            tagR.textContent = 'Mapa base (seco)';
 
             container.appendChild(line);
             container.appendChild(tagL);
@@ -1170,6 +1185,31 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
 
             L.DomEvent.disableClickPropagation(line);
             L.DomEvent.disableScrollPropagation(line);
+
+            function inspectActiveLayers() {
+                var activeEvent = null;
+                var hasMaskOverlay = false;
+                var labels = container.querySelectorAll('.leaflet-control-layers-overlays label');
+                for (var i = 0; i < labels.length; i++) {
+                    var cb = labels[i].querySelector('input[type="checkbox"]');
+                    if (!cb || !cb.checked) continue;
+                    var name = (labels[i].textContent || '').trim();
+                    if (name.indexOf('S2 RGB') !== -1) {
+                        activeEvent = 'Escena real: S2 RGB';
+                    } else if (name.indexOf('S1 SAR') !== -1) {
+                        if (!activeEvent) activeEvent = 'Escena real: S1 SAR';
+                    } else {
+                        hasMaskOverlay = true;
+                    }
+                }
+                return { activeEvent: activeEvent, hasMaskOverlay: hasMaskOverlay };
+            }
+
+            function setPaneClip(pane, poly) {
+                if (!pane) return;
+                pane.style.clipPath = poly;
+                pane.style.webkitClipPath = poly;
+            }
 
             function updateClip() {
                 var size = map.getSize();
@@ -1185,10 +1225,26 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
                     sp.x + 'px ' + nw.y + 'px, ' +
                     sp.x + 'px ' + se.y + 'px, ' +
                     nw.x + 'px ' + se.y + 'px)';
-                var pane = map.getPane('overlayPane');
-                if (pane) {
-                    pane.style.clipPath = poly;
-                    pane.style.webkitClipPath = poly;
+
+                var overlayPane = map.getPane('overlayPane');
+                var eventPane = map.getPane('fm_event_pane');
+                var state = inspectActiveLayers();
+
+                if (state.hasMaskOverlay) {
+                    setPaneClip(overlayPane, poly);
+                    setPaneClip(eventPane, '');
+                    tagL.textContent = 'Agua / capas activas';
+                    tagR.textContent = state.activeEvent ? state.activeEvent : 'Mapa base (seco)';
+                } else if (state.activeEvent) {
+                    setPaneClip(overlayPane, '');
+                    setPaneClip(eventPane, poly);
+                    tagL.textContent = state.activeEvent;
+                    tagR.textContent = 'Mapa base (seco)';
+                } else {
+                    setPaneClip(overlayPane, poly);
+                    setPaneClip(eventPane, '');
+                    tagL.textContent = 'Capas activas';
+                    tagR.textContent = 'Mapa base (seco)';
                 }
             }
 
@@ -1221,7 +1277,7 @@ def _add_vertical_curtain(m: folium.Map, start_ratio: float = 0.55) -> None:
                 if (map.dragging) map.dragging.enable();
             });
 
-            map.on('move zoom viewreset resize zoomend moveend', updateClip);
+            map.on('overlayadd overlayremove baselayerchange move zoom viewreset resize zoomend moveend', updateClip);
             map.whenReady(function() {
                 updateClip();
                 setTimeout(updateClip, 150);
@@ -2022,7 +2078,7 @@ def _render_map_workspace(
         type="primary" if curtain_on else "secondary",
         width="stretch",
         key="map_curtain_toggle",
-        help="Activa o desactiva el deslizador vertical sobre el mapa para ocultar/revelar capas y ver la imagen satelital base.",
+        help="Activa el deslizador vertical: compara las máscaras contra el mapa base seco o, si prendés S2 RGB / S1 SAR en Capas, contra la imagen real del evento.",
     ):
         st.session_state["map_curtain_on"] = not curtain_on
         st.rerun()
@@ -2103,30 +2159,45 @@ def _render_map_workspace(
     )
     valid_ha = float(summary.get("valid_area_ha", summary["aoi_ha"]))
     utm_zone = summary.get("utm_zone") or "UTM local"
-    st.caption(
-        f"Escena: `{sc.scene_id}` ({sc.event_name}) | "
-        f"M1: `{m_row['name']}` (Config {m_row['config']}) | "
-        f"S1: `{sc.s1_date or 'N/D'}` ({sc.orbit or 'N/D'}) | "
-        f"S2: `{sc.s2_date or 'No disponible'}` | "
-        f"Nubes S2: `{cloud_txt}` | "
-        f"Área válida: `{valid_ha:,.1f} / {summary['aoi_ha']:,.1f} ha` ({utm_zone}) | "
-        f"Desfase S1-S2: `{f'{res['lag_days']}d' if res['lag_days'] is not None else 'N/D'}` | "
-        f"Tiempo: `{res['elapsed_s']}s`"
-    )
+
+    configs_used = {str(m_row.get("config") or "")}
+    if res2 is not None:
+        configs_used.add(str(res2["model_row"].get("config") or ""))
+    uses_s1 = any(c in ("A", "B", "S1_only") for c in configs_used)
+    uses_s2 = any(c in ("B", "S2_only") for c in configs_used)
+
+    meta_parts = [
+        f"**Escena:** {sc.scene_id} ({sc.event_name})",
+        f"**M1:** {m_row['name']} (Config {m_row['config']})",
+    ]
+    if uses_s1:
+        meta_parts.append(f"**S1:** {sc.s1_date or 'N/D'} ({sc.orbit or 'N/D'})")
+    if uses_s2:
+        meta_parts.append(f"**S2:** {sc.s2_date or 'No disponible'}")
+        meta_parts.append(f"**Nubes S2:** {cloud_txt}")
+    meta_parts.append(f"**Área válida:** {valid_ha:,.1f} / {summary['aoi_ha']:,.1f} ha ({utm_zone})")
+    if uses_s1 and uses_s2:
+        lag_txt = f"{res['lag_days']}d" if res["lag_days"] is not None else "N/D"
+        meta_parts.append(f"**Desfase S1-S2:** {lag_txt}")
+    meta_parts.append(f"**Tiempo:** {res['elapsed_s']}s")
+    st.caption(" · ".join(meta_parts))
 
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric(
         "Agua detectada (ha)",
         f"{summary['flooded_ha']:,.1f}",
         delta=f"Prob. ≥ 0,8: {conf['high_conf_ha']:,.1f} ha ({conf['high_conf_pct']:.0f}%)",
+        delta_color="off",
         help="Agua superficial detectada (no permanente) en la fecha de la escena; no implica crecida nueva sin imagen previa.",
     )
     k2.metric("Agua permanente (ha)", f"{summary['perm_water_ha']:,.1f}")
     k3.metric(
         "% Área válida",
         f"{summary['flooded_pct_of_valid']:.1f}%",
+        delta=f"sobre {valid_ha:,.1f} ha válidas",
+        delta_color="off",
         help=(
-            f"Porcentaje sobre el área válida observada ({valid_ha:,.1f} ha). "
+            f"Porcentaje sobre el área válida observada por el sensor ({valid_ha:,.1f} ha). "
             f"Encuadre total del chip/AOI: {summary['aoi_ha']:,.1f} ha."
         ),
     )
@@ -2136,6 +2207,7 @@ def _render_map_workspace(
             "IoU de este chip",
             f"{live_m['iou']:.4f}",
             delta=f"Rec {live_m['recall']:.3f} · F1 {live_m['f1']:.3f}",
+            delta_color="off",
             help=(
                 "Evaluación en modo demostración contra etiqueta manual (LabelHand, ignorando -1). "
                 f"Precisión {live_m['precision']:.4f} · Recall {live_m['recall']:.4f}. "
@@ -2199,26 +2271,8 @@ def _render_map_workspace(
         else:
             st.caption("No se detectaron polígonos por encima del área mínima configurada.")
 
-        st.markdown("#### Estadísticas Zonales (dentro del agua detectada)")
-        zstats = summary.get("zonal_stats", {})
-        if zstats:
-            z_df = pd.DataFrame(zstats).T.reset_index().rename(columns={"index": "Variable"})
-            st.dataframe(z_df, width="stretch", hide_index=True)
-        else:
-            st.caption("Sin datos de terreno o sin píxeles de agua detectados.")
-
-        if live_m is not None:
-            st.caption(
-                f"Validación de este chip vs LabelHand (ignorando -1): "
-                f"IoU `{live_m['iou']:.4f}` · Precisión `{live_m['precision']:.4f}` · "
-                f"Recall `{live_m['recall']:.4f}` · F1 `{live_m['f1']:.4f}` | "
-                f"TP `{live_m['tp']:,}` · FP `{live_m['fp']:,}` · FN `{live_m['fn']:,}` · TN `{live_m['tn']:,}`"
-            )
-
     with col_exp:
         st.markdown("#### Exportación")
-        st.metric("Prob. ≥ 0,8", f"{conf['high_conf_ha']:,.1f} ha")
-        st.metric("Prob. < 0,8 (moderada)", f"{conf['moderate_conf_ha']:,.1f} ha")
         st.download_button(
             "Descargar GeoTIFF (Raster)",
             data=Path(res["tif_path"]).read_bytes(),
@@ -2252,6 +2306,48 @@ def _render_map_workspace(
                 saved_stem = save_scene_as_demo_stack(sc, stack_name=save_name)
                 _cached_load_offline_scene.clear()
                 st.success(f"Guardado como `{saved_stem}` (disponible en Offline -> Split `demo`).")
+
+    zstats = summary.get("zonal_stats", {})
+    if zstats or live_m is not None:
+        exp_title = (
+            "Detalle técnico — Estadísticas del relieve y validación del chip"
+            if live_m is not None
+            else "Detalle técnico — Estadísticas del relieve (dentro del agua detectada)"
+        )
+        with st.expander(exp_title, expanded=False):
+            if zstats:
+                st.markdown("**Estadísticas zonales del relieve (dentro del agua detectada)**")
+                var_labels = {
+                    "slope_deg": "Pendiente (°)",
+                    "hand_m": "HAND (m sobre cauce)",
+                    "dem_rel_m": "Elevación relativa (m)",
+                }
+                z_df = pd.DataFrame(zstats).T.reset_index().rename(
+                    columns={
+                        "index": "Variable",
+                        "mean": "Media",
+                        "median": "Mediana",
+                        "p90": "Percentil 90",
+                        "max": "Máximo",
+                    }
+                )
+                z_df["Variable"] = z_df["Variable"].map(lambda k: var_labels.get(str(k), str(k)))
+                st.dataframe(z_df, width="stretch", hide_index=True)
+            else:
+                st.caption("Sin datos de terreno o sin píxeles de agua detectados.")
+
+            st.caption(
+                f"Desglose de probabilidad del modelo: Prob. ≥ 0,8 = {conf['high_conf_ha']:,.1f} ha "
+                f"({conf['high_conf_pct']:.0f}%) · Prob. < 0,8 (moderada) = {conf['moderate_conf_ha']:,.1f} ha."
+            )
+
+            if live_m is not None:
+                st.caption(
+                    f"**Validación vs. etiqueta manual (LabelHand, ignorando -1):** "
+                    f"IoU {live_m['iou']:.4f} · Precisión {live_m['precision']:.4f} · "
+                    f"Recall {live_m['recall']:.4f} · F1 {live_m['f1']:.4f} | "
+                    f"TP {live_m['tp']:,} · FP {live_m['fp']:,} · FN {live_m['fn']:,} · TN {live_m['tn']:,}"
+                )
 
 
 def _find_matching_offline_chip(raster_path: str | None, model_name: str | None) -> str | None:

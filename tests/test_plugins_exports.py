@@ -467,9 +467,15 @@ def test_config_b_cloud_override_35_to_50_and_hard_cap() -> None:
     )
     assert not ok_51_ov and "50%" in msg_51_ov
 
-    # Reliability badge warns explicitly on cloudy Config B
+    # Reliability badge warns explicitly on cloudy Config B and adapts layer hints by sensor
     badge = compute_scene_reliability_badge("B", cloud_pct=42.0, lag_days=1)
     assert badge["level"] == "warning" and "42.0%" in badge["title"]
+    badge_unc_a = compute_scene_reliability_badge("A", cloud_pct=None, lag_days=None, uncertain_area_pct=15.0)
+    assert badge_unc_a["level"] == "warning"
+    assert "S1 SAR" in badge_unc_a["detail"]
+    assert "MNDWI" not in badge_unc_a["detail"]
+    badge_unc_b = compute_scene_reliability_badge("B", cloud_pct=20.0, lag_days=1, uncertain_area_pct=15.0)
+    assert badge_unc_b["level"] == "warning" and "MNDWI" in badge_unc_b["detail"]
 
 
 def test_argenmap_basemap_and_curtain_control() -> None:
@@ -482,10 +488,14 @@ def test_argenmap_basemap_and_curtain_control() -> None:
 
     m = folium.Map(location=[-34.16, -58.98], zoom_start=12, tiles=None)
     app_main._add_basemap_layers(m, active_basemap="Argenmap")
+    folium.map.CustomPane("fm_event_pane", z_index=350).add_to(m)
     app_main._add_vertical_curtain(m, start_ratio=0.55)
     html = m.get_root().render()
     assert "capabaseargenmap" in html
     assert "fm-curtain-slider" in html
+    assert "fm_event_pane" in html
+    assert "fm-curtain-tag-right" in html
+    assert "overlayadd" in html
     assert "overlayPane" in html
     assert "clipPath" in html
 

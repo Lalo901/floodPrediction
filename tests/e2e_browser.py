@@ -233,6 +233,20 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
                         "() => { const p = document.querySelector('.leaflet-overlay-pane'); return p ? p.style.clipPath : ''; }"
                     )
                     assert "polygon(" in clip_val, f"Expected overlayPane clipPath polygon, got: {clip_val!r}"
+                    tag_r_before = frame.locator('[data-testid="fm-curtain-tag-right"]').first.inner_text()
+                    assert "Mapa base" in tag_r_before, f"Unexpected default right curtain tag: {tag_r_before!r}"
+                    # Toggle S2 RGB Natural on -> right curtain tag must switch to Escena real: S2 RGB
+                    frame.locator(".leaflet-control-layers").first.hover()
+                    frame.wait_for_timeout(200)
+                    s2_lbl = frame.locator(".leaflet-control-layers-overlays label", has_text="S2 RGB Natural").first
+                    s2_lbl.locator("input").click()
+                    frame.wait_for_timeout(300)
+                    tag_r_after = frame.locator('[data-testid="fm-curtain-tag-right"]').first.inner_text()
+                    assert "Escena real: S2 RGB" in tag_r_after, f"Expected S2 RGB tag, got: {tag_r_after!r}"
+                    event_clip = frame.evaluate(
+                        "() => { const p = document.querySelector('.leaflet-fm_event_pane-pane'); return p ? p.style.clipPath : ''; }"
+                    )
+                    assert event_clip == "", f"Expected fm_event_pane unclipped under masks, got: {event_clip!r}"
                     curtain_found = True
                     break
             if not curtain_found:
@@ -242,7 +256,11 @@ def run_browser_e2e(base_url: str, screenshot_dir: Path | None = None) -> None:
             page.screenshot(path=str(screenshot_dir / "e2e_curtain_active.png"))
         page.get_by_role("button", name="Cortina", exact=True).click()
         _wait_idle(page)
-        print("3c) PASS: Argenmap IGN basemap & interactive vertical Cortina slider verified.")
+        # Verify collapsed Detalle técnico expander exists below the summary
+        page.get_by_text("Detalle técnico — Estadísticas del relieve", exact=False).first.wait_for(
+            state="visible", timeout=5_000
+        )
+        print("3c) PASS: Argenmap IGN basemap, smart 3-in-1 Cortina (S2/S1 vs basemap) & Detalle técnico verified.")
 
         # Open GeoPDF popover -> verify 300 DPI default -> generate ISO 32000 GeoPDF -> verify download button
         page.get_by_role("button", name="GeoPDF", exact=True).click()

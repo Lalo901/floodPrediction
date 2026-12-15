@@ -264,12 +264,17 @@ def compute_scene_reliability_badge(
             ),
         }
     if uncertain_area_pct > 12.0:
+        layers_hint = (
+            "Probabilidad y MNDWI"
+            if config_used in ("B", "S2_only")
+            else "Probabilidad y S1 SAR (Radar VV/VH)"
+        )
         return {
             "level": "warning",
             "title": "Precaución: zona con incertidumbre moderada/alta",
             "detail": (
                 f"El {uncertain_area_pct:.1f}% del área presenta probabilidades intermedias (0.35–0.65). "
-                "Revisa las capas de Probabilidad y MNDWI antes de tomar decisiones."
+                f"Revisa las capas de {layers_hint} antes de tomar decisiones."
             ),
         }
     if config_used == "A":
