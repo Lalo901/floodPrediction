@@ -93,29 +93,63 @@ def render_s1_rgba(s1: np.ndarray, valid_mask: np.ndarray | None = None) -> np.n
         valid = valid & valid_mask
     combined = np.where(valid, 0.65 * vv + 0.35 * vh, np.nan)
     gray = _stretch_channel(combined)
-    a = np.where(valid, 225, 0).astype(np.uint8)
+    a = np.where(valid, 255, 0).astype(np.uint8)
     return np.stack([gray, gray, gray, a], axis=-1)
 
 
 def render_s2_rgb_rgba(s2: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
-    """Natural-color Sentinel-2 RGB (B4, B3, B2) from 13-band or 6-band arrays."""
+    """Natural True-Color Sentinel-2 RGB (B4, B3, B2) with DOS1 haze removal and joint gamma scaling.
+
+    Removes L1C Rayleigh atmospheric blue haze via Dark-Object Subtraction (excluding bright clouds
+    when estimating scene contrast) and applies a shared RGB upper bound + gamma curve so vegetation,
+    muddy soil, dark water, and clouds preserve realistic natural color balance with 100% opacity.
+    """
     if s2.shape[0] == 13:
-        r_raw, g_raw, b_raw = s2[3], s2[2], s2[1]
+        r_raw = s2[3].astype(np.float32)
+        g_raw = s2[2].astype(np.float32)
+        b_raw = s2[1].astype(np.float32)
     else:
-        r_raw, g_raw, b_raw = s2[2], s2[1], s2[0]
+        r_raw = s2[2].astype(np.float32)
+        g_raw = s2[1].astype(np.float32)
+        b_raw = s2[0].astype(np.float32)
+
     valid = (
         np.isfinite(r_raw)
         & np.isfinite(g_raw)
         & np.isfinite(b_raw)
-        & ((r_raw + g_raw + b_raw) > 0)
+        & (r_raw > 0)
+        & (g_raw > 0)
+        & (b_raw > 0)
     )
     if valid_mask is not None:
         valid = valid & valid_mask
-    r = _stretch_channel(r_raw.astype(np.float32))
-    g = _stretch_channel(g_raw.astype(np.float32))
-    b = _stretch_channel(b_raw.astype(np.float32))
-    a = np.where(valid, 240, 0).astype(np.uint8)
-    return np.stack([r, g, b, a], axis=-1)
+    if not np.any(valid):
+        return np.zeros((r_raw.shape[0], r_raw.shape[1], 4), dtype=np.uint8)
+
+    # Exclude bright clouds (>2600 DN in all visible bands) when estimating atmospheric floor & contrast
+    non_cloud = valid & ~((r_raw > 2600.0) & (g_raw > 2600.0) & (b_raw > 2600.0))
+    ref_mask = non_cloud if np.count_nonzero(non_cloud) >= 100 else valid
+
+    r_lo = float(np.percentile(r_raw[ref_mask], 1.0)) * 0.92
+    g_lo = float(np.percentile(g_raw[ref_mask], 1.0)) * 0.92
+    b_lo = float(np.percentile(b_raw[ref_mask], 1.0)) * 0.92
+
+    r_dos = np.maximum(r_raw - r_lo, 0.0)
+    g_dos = np.maximum(g_raw - g_lo, 0.0)
+    b_dos = np.maximum(b_raw - b_lo, 0.0)
+
+    hi = max(
+        float(np.percentile(r_dos[ref_mask], 98.0)),
+        float(np.percentile(g_dos[ref_mask], 98.0)),
+        float(np.percentile(b_dos[ref_mask], 98.0)),
+        400.0,
+    )
+    gamma = 0.78
+    r_u8 = np.where(valid, np.round((np.clip(r_dos / hi, 0.0, 1.0) ** gamma) * 255.0), 0).astype(np.uint8)
+    g_u8 = np.where(valid, np.round((np.clip(g_dos / hi, 0.0, 1.0) ** gamma) * 255.0), 0).astype(np.uint8)
+    b_u8 = np.where(valid, np.round((np.clip(b_dos / hi, 0.0, 1.0) ** gamma) * 255.0), 0).astype(np.uint8)
+    a_u8 = np.where(valid, 255, 0).astype(np.uint8)
+    return np.stack([r_u8, g_u8, b_u8, a_u8], axis=-1)
 
 
 def render_water_index_rgba(

@@ -705,7 +705,7 @@ def _build_result_map(
             image=urls["s1"],
             bounds=img_bounds,
             name=s1_lbl,
-            opacity=0.88,
+            opacity=1.0,
             show=False,
             pane="fm_event_pane",
         ).add_to(m)
@@ -717,7 +717,7 @@ def _build_result_map(
             image=urls["s2"],
             bounds=img_bounds,
             name="S2 RGB Natural",
-            opacity=0.92,
+            opacity=1.0,
             show=(not has_s1),
             pane="fm_event_pane",
         ).add_to(m)
